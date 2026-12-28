@@ -17,6 +17,7 @@ from pyme_rag.evaluation.benchmark import (
     run_retrieval_benchmark,
     verify_sql_references,
 )
+from pyme_rag.evaluation.ragbench_loader import run_ragbench_retrieval_benchmark
 from pyme_rag.ingestion.doc_loader import load_documents_from_dir
 from pyme_rag.ingestion.table_loader import list_tables, load_tables_from_dir
 from pyme_rag.retrieval.doc_index import HybridDocIndex
@@ -92,6 +93,22 @@ def eval_retrieval(
     if list_tables(settings.tables_db_path):
         sql_checks = verify_sql_references(questions, settings.tables_db_path)
         console.print(f"[green]Verified {len(sql_checks)} reference SQL queries in read-only mode.[/green]")
+
+
+@app.command("eval-ragbench")
+def eval_ragbench(
+    subset: str = typer.Option("techqa", "--subset", help="RAGBench subset (e.g. techqa, finqa, cuad)."),
+    split: str = typer.Option("test", "--split", help="Dataset split."),
+    samples: int = typer.Option(100, "--samples", "-n", help="Max unique questions to evaluate."),
+    output: Path = typer.Option(Path("reports/ragbench_techqa.md"), "--output", "-o"),
+) -> None:
+    """Run the $0 offline retrieval benchmark on a real public enterprise dataset (RAGBench)."""
+    report = run_ragbench_retrieval_benchmark(subset=subset, split=split, max_questions=samples)
+    md = format_retrieval_markdown(report)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(md, encoding="utf-8")
+    console.print(md)
+    console.print(f"[cyan]Saved report to {output.resolve()}[/cyan]")
 
 
 @app.command("eval-qa")

@@ -90,10 +90,17 @@ def run_retrieval_benchmark(
 
 
 def format_retrieval_markdown(report: Dict[str, Any]) -> str:
+    header_meta = f"**Questions evaluated:** {report['n_questions']} (0 LLM API calls)"
+    if report.get("dataset"):
+        header_meta = (
+            f"**Dataset:** `{report['dataset']}`  \n"
+            f"**Corpus:** {report.get('n_docs', '-')} unique docs / {report.get('n_chunks', '-')} chunks  \n"
+            + header_meta
+        )
     lines = [
         "# Offline Document Retrieval Benchmark",
         "",
-        f"**Questions evaluated:** {report['n_questions']} (0 LLM API calls)",
+        header_meta,
         "",
         "| Strategy | Recall@1 | Recall@3 | Recall@5 | MRR | Median Latency (ms) |",
         "|---|---:|---:|---:|---:|---:|",
@@ -105,7 +112,7 @@ def format_retrieval_markdown(report: Dict[str, Any]) -> str:
         )
     lines += [
         "",
-        "## Paired Statistical Tests (`dense` vs `hybrid_reranked`)",
+        "## Paired Statistical Tests (Wilcoxon Two-Sided + Holm-Bonferroni)",
         "",
         "| Metric | n | Control | Treatment | Delta | p | p_Holm | Kerby r | 95% CI | Significant |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---|---|",
