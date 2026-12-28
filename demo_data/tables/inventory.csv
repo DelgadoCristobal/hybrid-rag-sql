@@ -1,0 +1,21 @@
+sku,product_name,category,supplier,stock_qty,min_stock,unit_cost,sale_price,warehouse
+NP-101,Centrifugal Pump 2HP,pumps,Nordic Pumps GmbH,14,10,420.00,690.00,Madrid
+NP-102,Submersible Pump 5HP,pumps,Nordic Pumps GmbH,3,6,780.00,1250.00,Madrid
+NP-204,High-Pressure Seal Kit,seals,Nordic Pumps GmbH,45,20,38.00,75.00,Bilbao
+NP-208,Impeller Rotor Stainless,spares,Nordic Pumps GmbH,5,12,165.00,295.00,Bilbao
+NP-310,Axial Flow Pump 10HP,pumps,Nordic Pumps GmbH,4,4,1350.00,2100.00,Madrid
+HV-110,Hydraulic Valve 3/4 in,valves,Valvulas Iberica,28,15,92.00,160.00,Madrid
+HV-125,Proportional Control Valve,valves,Valvulas Iberica,6,10,340.00,590.00,Sevilla
+HV-140,Safety Relief Valve 200bar,valves,Valvulas Iberica,19,8,110.00,195.00,Bilbao
+HV-155,Check Valve DN50,valves,Valvulas Iberica,34,15,54.00,98.00,Madrid
+HS-201,Braided Hydraulic Hose 5m,hoses,Hidraulica Sur,60,25,28.00,55.00,Sevilla
+HS-205,Quick Coupler Set ISO-B,fittings,Hidraulica Sur,11,20,42.00,82.00,Sevilla
+HS-212,Cylinder Repair Kit 80mm,hydraulics,Hidraulica Sur,17,10,65.00,125.00,Madrid
+HS-220,Pressure Gauge 0-400bar,instruments,Hidraulica Sur,8,12,35.00,70.00,Bilbao
+HS-230,Return Line Filter 10um,filters,Hidraulica Sur,42,18,22.00,48.00,Sevilla
+CM-501,Custom Titanium Flange,custom,Talleres Mecanizados,2,5,290.00,580.00,Bilbao
+CM-504,Custom Manifold Block A4,custom,Talleres Mecanizados,4,3,410.00,820.00,Bilbao
+EL-601,Servo Drive Controller 4kW,electronics,Automacion Iberica,7,6,520.00,890.00,Madrid
+EL-610,Inductive Proximity Sensor,electronics,Automacion Iberica,52,20,19.00,42.00,Madrid
+EL-615,PLC Analog Input Module,electronics,Automacion Iberica,9,5,245.00,430.00,Madrid
+EL-622,Thermal Overload Relay,electronics,Automacion Iberica,23,12,48.00,92.00,Sevilla

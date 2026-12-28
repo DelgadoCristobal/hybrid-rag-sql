@@ -1,0 +1,115 @@
+"""Typer CLI for pyme-rag-assistant."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+from rich.console import Console
+from rich.panel import Panel
+from rich.table import Table
+import typer
+
+from pyme_rag.assistant import PymeAssistant
+from pyme_rag.config import settings
+from pyme_rag.evaluation.benchmark import (
+    format_retrieval_markdown,
+    run_qa_benchmark,
+    run_retrieval_benchmark,
+    verify_sql_references,
+)
+from pyme_rag.ingestion.doc_loader import load_documents_from_dir
+from pyme_rag.ingestion.table_loader import list_tables, load_tables_from_dir
+from pyme_rag.retrieval.doc_index import HybridDocIndex
+
+app = typer.Typer(name="pyme-rag", help="Pragmatic SMB RAG assistant (Hybrid Docs + Safe SQL).", add_completion=False)
+console = Console()
+
+
+@app.command()
+def ingest(
+    docs_dir: Path = typer.Option(Path("demo_data/docs"), "--docs", help="Directory with PDF/DOCX/MD/TXT documents."),
+    tables_dir: Path = typer.Option(Path("demo_data/tables"), "--tables", help="Directory with CSV/Excel tables."),
+) -> None:
+    """Ingest documents into the hybrid SQLite index and tables into read-only SQLite."""
+    chunks = load_documents_from_dir(docs_dir, max_chars=settings.chunk_max_chars)
+    doc_index = HybridDocIndex()
+    n_chunks = doc_index.index_chunks(chunks)
+    table_counts = load_tables_from_dir(tables_dir, settings.tables_db_path)
+
+    console.print(Panel.fit(f"[bold green]Indexed {n_chunks} document chunks and {len(table_counts)} SQL table(s).[/bold green]"))
+    for doc in doc_index.list_documents():
+        console.print(f"  [cyan]DOC[/cyan]   {doc['filename']} ({doc['chunks']} chunks)")
+    for tbl, nrows in table_counts.items():
+        console.print(f"  [magenta]TABLE[/magenta] {tbl} ({nrows} rows)")
+
+
+@app.command()
+def ask(
+    question: str = typer.Argument(..., help="Business question to answer."),
+    mode: str = typer.Option("auto", "--mode", "-m", help="Routing mode: auto | dense | hybrid | sql"),
+) -> None:
+    """Answer a question using Hybrid Docs, Read-Only SQL, or both."""
+    res = PymeAssistant().ask(question, mode=mode)
+    console.print(f"[bold magenta]Route:[/bold magenta] [bold cyan]{res.route.upper()}[/bold cyan]  |  Abstained: {res.abstained}\n")
+    console.print(Panel(res.answer, title="Answer"))
+
+    if res.citations:
+        t = Table(title="Document Citations")
+        t.add_column("#", width=4)
+        t.add_column("File", style="cyan")
+        t.add_column("Section / Page")
+        t.add_column("Rerank", justify="right")
+        for i, c in enumerate(res.citations, start=1):
+            loc = f"p.{c['page']}" if c.get("page") else (c.get("section") or "body")
+            t.add_row(str(i), c["filename"], loc, str(c.get("rerank_score", c.get("score", "-"))))
+        console.print(t)
+
+    if res.sql_result and res.sql_result.get("sql"):
+        console.print(f"\n[bold yellow]SQL:[/bold yellow] {res.sql_result['sql']}")
+        if res.sql_result.get("columns"):
+            st = Table(title=f"SQL Result ({res.sql_result['row_count']} rows)")
+            for col in res.sql_result["columns"]:
+                st.add_column(col)
+            for row in res.sql_result["rows"][:15]:
+                st.add_row(*[str(v) for v in row])
+            console.print(st)
+
+
+@app.command("eval-retrieval")
+def eval_retrieval(
+    questions: Path = typer.Option(Path("demo_data/eval_questions.json"), "--questions", "-q"),
+    output: Path = typer.Option(Path("reports/retrieval_benchmark.md"), "--output", "-o"),
+) -> None:
+    """Run the $0 offline retrieval benchmark (Dense vs BM25 vs Hybrid RRF vs Hybrid + CE)."""
+    report = run_retrieval_benchmark(questions, HybridDocIndex())
+    md = format_retrieval_markdown(report)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(md, encoding="utf-8")
+    console.print(md)
+    console.print(f"[cyan]Saved report to {output.resolve()}[/cyan]")
+
+    # Also verify SQL reference queries cleanly against tables.db if present.
+    if list_tables(settings.tables_db_path):
+        sql_checks = verify_sql_references(questions, settings.tables_db_path)
+        console.print(f"[green]Verified {len(sql_checks)} reference SQL queries in read-only mode.[/green]")
+
+
+@app.command("eval-qa")
+def eval_qa(
+    questions: Path = typer.Option(Path("demo_data/eval_questions.json"), "--questions", "-q"),
+    output: Path = typer.Option(Path("reports/qa_benchmark.json"), "--output", "-o"),
+) -> None:
+    """Run end-to-end QA benchmark (requires LLM API key or running Ollama)."""
+    payload = run_qa_benchmark(questions, PymeAssistant(), output_path=output)
+    console.print(f"[green]Evaluated {payload['n_questions']} questions -> {output.resolve()}[/green]")
+
+
+@app.command()
+def ui(port: int = typer.Option(8501, "--port", "-p")) -> None:
+    """Launch the minimal Streamlit demo UI."""
+    ui_path = Path(__file__).with_name("ui.py")
+    subprocess.run([sys.executable, "-m", "streamlit", "run", str(ui_path), f"--server.port={port}"], check=False)
+
+
+if __name__ == "__main__":
+    app()

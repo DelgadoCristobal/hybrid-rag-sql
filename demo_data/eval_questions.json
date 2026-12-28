@@ -1,0 +1,229 @@
+[
+  {
+    "id": "doc_01",
+    "category": "doc",
+    "question": "What are the payment terms with Nordic Pumps GmbH?",
+    "expected_doc": "supplier_agreement_nordic",
+    "expected_answer": "Net-45 calendar days via SEPA transfer"
+  },
+  {
+    "id": "doc_02",
+    "category": "doc",
+    "question": "What is the late delivery penalty rate and cap in the Nordic Pumps contract?",
+    "expected_doc": "supplier_agreement_nordic",
+    "expected_answer": "1.5% per full week, capped at 7.5%"
+  },
+  {
+    "id": "doc_03",
+    "category": "doc",
+    "question": "What is the SLA response time for Gold Tier customers?",
+    "expected_doc": "sla_and_warranty_policy",
+    "expected_answer": "4 hours (24/7)"
+  },
+  {
+    "id": "doc_04",
+    "category": "doc",
+    "question": "How long is the warranty on hydraulic valves and what email handles escalations?",
+    "expected_doc": "sla_and_warranty_policy",
+    "expected_answer": "24 months; ops-escalation@iberia-industrial.example"
+  },
+  {
+    "id": "doc_05",
+    "category": "doc",
+    "question": "What is the restocking fee for opened non-defective returns?",
+    "expected_doc": "return_and_refund_policy",
+    "expected_answer": "15% restocking fee"
+  },
+  {
+    "id": "doc_06",
+    "category": "doc",
+    "question": "Are custom-machined CM- prefix products refundable?",
+    "expected_doc": "return_and_refund_policy",
+    "expected_answer": "Strictly non-refundable unless failing dimensional inspection against the signed CAD drawing"
+  },
+  {
+    "id": "doc_07",
+    "category": "doc",
+    "question": "What volume discount applies to a €25,000 net purchase order?",
+    "expected_doc": "commercial_terms_2026",
+    "expected_answer": "5% volume discount"
+  },
+  {
+    "id": "doc_08",
+    "category": "doc",
+    "question": "At what net order amount does freight become free and what is the late payment interest rate?",
+    "expected_doc": "commercial_terms_2026",
+    "expected_answer": "Above €2,500 net; 8% per annum"
+  },
+  {
+    "id": "doc_09",
+    "category": "doc",
+    "question": "How many remote days per week do engineering and inside sales staff get?",
+    "expected_doc": "hr_remote_work_policy",
+    "expected_answer": "2 days remote per week (3 days office)"
+  },
+  {
+    "id": "doc_10",
+    "category": "doc",
+    "question": "What is the monthly home-office stipend and annual training budget per employee?",
+    "expected_doc": "hr_remote_work_policy",
+    "expected_answer": "€60/month stipend and €1,200/year training budget"
+  },
+  {
+    "id": "doc_11",
+    "category": "doc",
+    "question": "Within how many minutes must a P1 incident war-room be opened?",
+    "expected_doc": "incident_response_playbook",
+    "expected_answer": "30 minutes"
+  },
+  {
+    "id": "doc_12",
+    "category": "doc",
+    "question": "What are the ERP disaster recovery RPO and RTO targets?",
+    "expected_doc": "incident_response_playbook",
+    "expected_answer": "RPO 1 hour, RTO 4 hours"
+  },
+  {
+    "id": "sql_01",
+    "category": "sql",
+    "question": "How many overdue invoices are there?",
+    "reference_sql": "SELECT COUNT(*) AS overdue_count FROM invoices WHERE status = 'overdue'",
+    "expected_answer": 5
+  },
+  {
+    "id": "sql_02",
+    "category": "sql",
+    "question": "What is the total gross amount (including VAT) of all overdue invoices?",
+    "reference_sql": "SELECT ROUND(SUM(total_amount), 2) AS overdue_total FROM invoices WHERE status = 'overdue'",
+    "expected_answer": 58685.0
+  },
+  {
+    "id": "sql_03",
+    "category": "sql",
+    "question": "Which client has the highest total invoiced amount across all statuses?",
+    "reference_sql": "SELECT client, ROUND(SUM(total_amount), 2) AS total_billed FROM invoices GROUP BY client ORDER BY total_billed DESC LIMIT 1",
+    "expected_answer": {
+      "client": "Energia Levante",
+      "total_billed": 80586.0
+    }
+  },
+  {
+    "id": "sql_04",
+    "category": "sql",
+    "question": "What is the total net amount billed in the hydraulics category?",
+    "reference_sql": "SELECT ROUND(SUM(net_amount), 2) AS hydraulics_net_total FROM invoices WHERE category = 'hydraulics'",
+    "expected_answer": 127800.0
+  },
+  {
+    "id": "sql_05",
+    "category": "sql",
+    "question": "How much is currently pending payment across all pending invoices?",
+    "reference_sql": "SELECT ROUND(SUM(total_amount), 2) AS pending_total FROM invoices WHERE status = 'pending'",
+    "expected_answer": 70543.0
+  },
+  {
+    "id": "sql_06",
+    "category": "sql",
+    "question": "How many invoices were issued to Construcciones Delta?",
+    "reference_sql": "SELECT COUNT(*) AS invoice_count FROM invoices WHERE client = 'Construcciones Delta'",
+    "expected_answer": 5
+  },
+  {
+    "id": "sql_07",
+    "category": "sql",
+    "question": "Which SKUs are strictly below their minimum stock level?",
+    "reference_sql": "SELECT sku, product_name, stock_qty, min_stock FROM inventory WHERE stock_qty < min_stock ORDER BY sku",
+    "expected_answer": [
+      "CM-501",
+      "HS-205",
+      "HS-220",
+      "HV-125",
+      "NP-102",
+      "NP-208"
+    ]
+  },
+  {
+    "id": "sql_08",
+    "category": "sql",
+    "question": "What is the total inventory value at unit cost across all warehouses?",
+    "reference_sql": "SELECT ROUND(SUM(stock_qty * unit_cost), 2) AS total_cost_value FROM inventory",
+    "expected_answer": 39305.0
+  },
+  {
+    "id": "sql_09",
+    "category": "sql",
+    "question": "Which warehouse holds the highest total quantity of units in stock?",
+    "reference_sql": "SELECT warehouse, SUM(stock_qty) AS total_units FROM inventory GROUP BY warehouse ORDER BY total_units DESC LIMIT 1",
+    "expected_answer": {
+      "warehouse": "Madrid",
+      "total_units": 168
+    }
+  },
+  {
+    "id": "sql_10",
+    "category": "sql",
+    "question": "Which SKU has the highest gross unit margin (sale_price - unit_cost)?",
+    "reference_sql": "SELECT sku, product_name, ROUND(sale_price - unit_cost, 2) AS unit_margin FROM inventory ORDER BY unit_margin DESC LIMIT 1",
+    "expected_answer": {
+      "sku": "NP-310",
+      "product_name": "Axial Flow Pump 10HP",
+      "unit_margin": 750.0
+    }
+  },
+  {
+    "id": "sql_11",
+    "category": "sql",
+    "question": "How many distinct products are supplied by Nordic Pumps GmbH?",
+    "reference_sql": "SELECT COUNT(*) AS product_count FROM inventory WHERE supplier = 'Nordic Pumps GmbH'",
+    "expected_answer": 5
+  },
+  {
+    "id": "sql_12",
+    "category": "sql",
+    "question": "What is the total paid revenue (total_amount) for the spares category?",
+    "reference_sql": "SELECT ROUND(SUM(total_amount), 2) AS spares_paid_total FROM invoices WHERE status = 'paid' AND category = 'spares'",
+    "expected_answer": 34243.0
+  },
+  {
+    "id": "una_01",
+    "category": "unanswerable",
+    "question": "What is the CEO's personal mobile phone number?",
+    "expected_doc": null,
+    "expected_answer": null
+  },
+  {
+    "id": "una_02",
+    "category": "unanswerable",
+    "question": "What is the exact date of the planned 2027 Madrid office relocation?",
+    "expected_doc": null,
+    "expected_answer": null
+  },
+  {
+    "id": "una_03",
+    "category": "unanswerable",
+    "question": "What is the VAT tax ID (CIF) of Metalurgica Norte?",
+    "expected_doc": null,
+    "expected_answer": null
+  },
+  {
+    "id": "una_04",
+    "category": "unanswerable",
+    "question": "How many sick leave days were taken in February 2026?",
+    "expected_doc": null,
+    "expected_answer": null
+  },
+  {
+    "id": "una_05",
+    "category": "unanswerable",
+    "question": "What discount contract does IIS have with Siemens Energy?",
+    "expected_doc": null,
+    "expected_answer": null
+  },
+  {
+    "id": "una_06",
+    "category": "unanswerable",
+    "question": "What is the net profit margin target for the 2028 fiscal year?",
+    "expected_doc": null,
+    "expected_answer": null
+  }
+]

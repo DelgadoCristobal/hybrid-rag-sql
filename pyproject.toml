@@ -1,0 +1,9 @@
+[project]
+name = "pyme-rag-assistant"
+version = "0.1.0"
+description = "Pragmatic hybrid RAG assistant for SMBs: documents (Dense + BM25 + RRF + Cross-Encoder) and tabular data (read-only SQLite)."
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
