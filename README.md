@@ -22,9 +22,12 @@ User Question
                        └──► Exact Calculation + SQL Trace & Result Table
 ```
 
-## Real Measured Results (`RAGBench TechQA`, $0 Local Evaluation)
+## Real Measured Results (`RAGBench`, $0.00 Local Evaluation)
 
-Evaluated locally with zero LLM API calls on **`galileo-ai/ragbench` (`techqa/test`)** — **769 unique IBM enterprise troubleshooting documents / 7,376 chunks / 100 unique questions**:
+All retrieval benchmarks run **100% locally with zero LLM API calls** using `galileo-ai/ragbench`:
+
+### Domain 1 — Enterprise Tech Support (`techqa/test`, cross-document)
+**Corpus:** 769 unique IBM troubleshooting docs / 7,376 chunks / `N = 100` unique questions
 
 | Strategy | Recall@1 | Recall@3 | Recall@5 | MRR | Median Latency (ms) |
 |---|---:|---:|---:|---:|---:|
@@ -33,19 +36,24 @@ Evaluated locally with zero LLM API calls on **`galileo-ai/ragbench` (`techqa/te
 | `hybrid_rrf` (`Dense + BM25`) | 0.550 | 0.750 | 0.810 | 0.655 | 169.5 |
 | `hybrid_reranked` (`+ ms-marco-MiniLM-L-6-v2`) | 0.460 | 0.650 | 0.780 | 0.574 | 874.0 |
 
-**Paired Statistical Tests (Wilcoxon Two-Sided + Holm-Bonferroni, `n = 100`):**
+*(Paired Wilcoxon two-sided + Holm: `mrr_bm25_vs_hybrid_ce` Δ = `-0.095`, `p = 0.0347`, 95% CI `[-0.182, -0.0095]`, `p_Holm = 0.1388`, Kerby `r = -0.339`.)*
 
-| Metric | Control | Treatment | Delta | `p` | `p_Holm` | Kerby `r` | 95% CI | Significant |
-|---|---:|---:|---:|---:|---:|---:|---|---|
-| `mrr_dense_vs_hybrid_ce` | 0.619 | 0.574 | -0.045 | 0.2584 | 0.7753 | -0.195 | (-0.1263, 0.0342) | NO |
-| `recall1_dense_vs_hybrid_ce` | 0.520 | 0.460 | -0.060 | 0.2733 | 0.7753 | -0.200 | (-0.17, 0.05) | NO |
-| `recall5_dense_vs_hybrid_ce` | 0.780 | 0.780 | +0.000 | 1.0000 | 1.0000 | 0.000 | (-0.08, 0.08) | NO |
-| `mrr_bm25_vs_hybrid_ce` | 0.668 | 0.574 | -0.095 | 0.0347 | 0.1388 | -0.339 | (-0.182, -0.0095) | NO |
+### Domain 2 — Enterprise Legal Contracts (`cuad/test`, within-contract clauses)
+**Corpus:** 68 unique SEC contracts / 6,581 chunks / `N = 100` unique `(contract, question)` pairs
+
+| Strategy | Recall@1 | Recall@3 | Recall@5 | MRR | Median Latency (ms) |
+|---|---:|---:|---:|---:|---:|
+| `dense` (`all-MiniLM-L6-v2`) | 0.370 | 0.550 | **0.710** | 0.480 | 13.6 |
+| `bm25` (Okapi BM25) | 0.350 | 0.610 | 0.640 | 0.468 | 0.4 |
+| **`hybrid_rrf` (`Dense + BM25`)** | **0.420** | **0.620** | 0.700 | **0.526** | **10.1** |
+| `hybrid_reranked` (`+ ms-marco-MiniLM-L-6-v2`) | 0.400 | 0.620 | 0.700 | 0.514 | 326.5 |
+
+*(Paired Wilcoxon two-sided + Holm: `mrr_dense_vs_hybrid_rrf` Δ = `+0.046`, `p = 0.1640`, 95% CI `[-0.0085, 0.1032]`, `p_Holm = 0.8198`, Kerby `r = +0.238`; `mrr_bm25_vs_hybrid_ce` Δ = `+0.046`, `p = 0.1704`, `p_Holm = 0.8198`.)*
 
 ### Key Engineering Findings (Measured, Not Assumed)
 
-1. **Exact lexical matching matters on enterprise tech docs:** Okapi BM25 outperformed `all-MiniLM-L6-v2` dense search across every metric (`+5 pp` Recall@1, `+8 pp` Recall@3, `+5 pp` Recall@5, `+0.049` MRR).
-2. **A generic Cross-Encoder can hurt out-of-domain:** Adding `cross-encoder/ms-marco-MiniLM-L-6-v2` degraded MRR from `0.668` (BM25) / `0.655` (Hybrid RRF) down to `0.574` while adding **`+704 ms`** latency — motivating domain-specific rerankers or weighted RRF tuning before paying reranker latency in production.
+1. **No single retriever wins every enterprise domain:** On exact-code tech support (`TechQA`), **BM25** beat `all-MiniLM-L6-v2` (`MRR 0.668 vs 0.619`). On paraphrased legal clauses (`CUAD`), **Dense** beat BM25 (`R@5 0.710 vs 0.640`) and **`Hybrid RRF`** outperformed both (`MRR 0.526`, `+0.046` vs Dense, `+0.058` vs BM25) in `10.1 ms`.
+2. **A generic Cross-Encoder consistently hurt `hybrid_rrf` out-of-domain:** Adding `cross-encoder/ms-marco-MiniLM-L-6-v2` lowered MRR on **both** benchmarks (`0.655 → 0.574` on TechQA; `0.526 → 0.514` on CUAD) while inflating median latency **5× to 32×** (`169.5 → 874.0 ms` and `10.1 → 326.5 ms`). Note that at `N = 100` Holm-adjusted tests remain non-significant (`p_Holm >= 0.05`); scaling `--samples` is the next step for thesis-level statistical power.
 3. **Why not pure vector search for invoices/inventory?** Embeddings cannot sum overdue totals or filter stock thresholds accurately. Routing tabular queries to strict read-only SQLite guarantees exact arithmetic and full SQL auditability.
 4. **Why no GraphRAG / LangGraph here?** In an earlier controlled pilot (60 clean CRAG docs extracted with Gemini, 20 balanced questions including 10 multi-hop), textual graph injection produced **0/20** real wins and **0/10** new supporting documents while making retrieval **7× slower** (`68 ms → 479 ms`).
 
@@ -64,8 +72,9 @@ python -m venv .venv
 .venv\Scripts\activate
 pip install -r requirements.txt
 
-# 2. Reproduce the real enterprise benchmark ($0, zero API keys required)
-python -m pyme_rag.cli eval-ragbench --subset techqa --samples 100 --output reports/ragbench_techqa.md
+# 2. Reproduce both real enterprise benchmarks ($0.00, zero API keys required)
+python -m pyme_rag.cli eval-ragbench --subset techqa --samples 100
+python -m pyme_rag.cli eval-ragbench --subset cuad --samples 100
 
 # 3. Ingest the operational demo (docs + CSV tables) and verify SQL queries
 python -m pyme_rag.cli ingest
@@ -95,7 +104,7 @@ src/pyme_rag/
     sql_engine.py           # Read-only SQLite validator + Text-to-SQL
   evaluation/
     benchmark.py            # Offline retrieval eval, SQL verifier & QA eval
-    ragbench_loader.py      # Public enterprise RAGBench loader & evaluator
+    ragbench_loader.py      # Public enterprise RAGBench loader (cross-doc + within-doc)
     statistics.py           # Paired Wilcoxon, Kerby r, Holm-Bonferroni, bootstrap CI
 ```
 

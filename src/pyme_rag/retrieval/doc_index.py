@@ -1,5 +1,6 @@
 """SQLite-backed hybrid document index: Dense cosine + pure-Python Okapi BM25 + RRF."""
 from collections import Counter
+from contextlib import closing
 import math
 from pathlib import Path
 import re
@@ -101,7 +102,7 @@ class HybridDocIndex:
         return _normalize_rows(arr)
 
     def _init_schema(self) -> None:
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS chunks (
@@ -137,7 +138,7 @@ class HybridDocIndex:
             )
             for i, c in enumerate(chunks)
         ]
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.executemany("DELETE FROM chunks WHERE doc_id = ?", [(d,) for d in doc_ids])
             conn.executemany(
                 """
@@ -150,11 +151,11 @@ class HybridDocIndex:
         return len(rows)
 
     def count(self) -> int:
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             return int(conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0])
 
     def list_documents(self) -> List[Dict[str, Any]]:
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             rows = conn.execute(
                 "SELECT doc_id, filename, COUNT(*) FROM chunks GROUP BY doc_id, filename ORDER BY filename"
             ).fetchall()
@@ -163,7 +164,7 @@ class HybridDocIndex:
     def _ensure_loaded(self) -> None:
         if not self._cache_dirty:
             return
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             rows = conn.execute(
                 "SELECT chunk_id, doc_id, filename, section, page, chunk_index, text, embedding "
                 "FROM chunks ORDER BY doc_id, chunk_index"

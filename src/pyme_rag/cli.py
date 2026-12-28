@@ -97,18 +97,19 @@ def eval_retrieval(
 
 @app.command("eval-ragbench")
 def eval_ragbench(
-    subset: str = typer.Option("techqa", "--subset", help="RAGBench subset (e.g. techqa, finqa, cuad)."),
+    subset: str = typer.Option("techqa", "--subset", help="RAGBench subset (e.g. techqa, cuad, finqa)."),
     split: str = typer.Option("test", "--split", help="Dataset split."),
     samples: int = typer.Option(100, "--samples", "-n", help="Max unique questions to evaluate."),
-    output: Path = typer.Option(Path("reports/ragbench_techqa.md"), "--output", "-o"),
+    output: Path = typer.Option(None, "--output", "-o", help="Output markdown path (defaults to reports/ragbench_<subset>.md)."),
 ) -> None:
     """Run the $0 offline retrieval benchmark on a real public enterprise dataset (RAGBench)."""
+    out_path = output or Path(f"reports/ragbench_{subset}.md")
     report = run_ragbench_retrieval_benchmark(subset=subset, split=split, max_questions=samples)
     md = format_retrieval_markdown(report)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(md, encoding="utf-8")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(md, encoding="utf-8")
     console.print(md)
-    console.print(f"[cyan]Saved report to {output.resolve()}[/cyan]")
+    console.print(f"[cyan]Saved report to {out_path.resolve()}[/cyan]")
 
 
 @app.command("eval-qa")
