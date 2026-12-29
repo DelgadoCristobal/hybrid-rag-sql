@@ -1,9 +1,10 @@
-"""Disk-backed float16 memory-mapped vector store with block-streamed pre-filtered search."""
+"""Disk-backed float16 memory-mapped vector store with block-streamed pre-filtered search and compaction."""
 import json
 import os
 from pathlib import Path
 import threading
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
+import uuid
 
 import numpy as np
 
@@ -34,7 +35,7 @@ class MemmapVectorStore:
         self._lock = threading.RLock()
         self._dim: int = 0
         self._count: int = 0
-        self._meta_mtime_ns: int = -1
+        self._file_sig: Optional[Tuple[int, int, int]] = None
         self._mmap: Optional[np.memmap] = None
         self._load_meta()
 
@@ -50,37 +51,52 @@ class MemmapVectorStore:
             self._refresh_meta_if_changed()
             return self._count
 
-    def _load_meta(self) -> None:
+    def _current_file_sig(self) -> Optional[Tuple[int, int, int]]:
         if not self.meta_path.exists():
+            return None
+        meta_st = self.meta_path.stat()
+        vec_size = self.vectors_path.stat().st_size if self.vectors_path.exists() else 0
+        return (meta_st.st_mtime_ns, meta_st.st_size, vec_size)
+
+    def _load_meta(self) -> None:
+        sig = self._current_file_sig()
+        if sig is None:
             self._dim = 0
             self._count = 0
-            self._meta_mtime_ns = -1
+            self._file_sig = None
             return
-        st = self.meta_path.stat()
         raw = json.loads(self.meta_path.read_text(encoding="utf-8"))
         self._dim = int(raw.get("dim", 0))
         self._count = int(raw.get("count", 0))
-        self._meta_mtime_ns = st.st_mtime_ns
+        self._file_sig = sig
 
     def _refresh_meta_if_changed(self) -> None:
-        if not self.meta_path.exists():
-            if self._count != 0 or self._dim != 0:
+        sig = self._current_file_sig()
+        if sig is None:
+            if self._count != 0 or self._dim != 0 or self._file_sig is not None:
                 self._close_mmap()
                 self._dim = 0
                 self._count = 0
-                self._meta_mtime_ns = -1
+                self._file_sig = None
             return
-        mtime_ns = self.meta_path.stat().st_mtime_ns
-        if mtime_ns != self._meta_mtime_ns:
+        if sig != self._file_sig:
             self._close_mmap()
             self._load_meta()
 
     def _write_meta(self) -> None:
         payload = {"dim": self._dim, "count": self._count, "dtype": "float16"}
-        tmp_path = self.meta_path.with_suffix(".json.tmp")
-        tmp_path.write_text(json.dumps(payload), encoding="utf-8")
-        os.replace(tmp_path, self.meta_path)
-        self._meta_mtime_ns = self.meta_path.stat().st_mtime_ns
+        tmp_path = self.meta_path.parent / f"{self.meta_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+        try:
+            tmp_path.write_text(json.dumps(payload), encoding="utf-8")
+            os.replace(tmp_path, self.meta_path)
+        except Exception:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+            raise
+        self._file_sig = self._current_file_sig()
 
     def _close_mmap(self) -> None:
         mm = self._mmap
@@ -139,6 +155,53 @@ class MemmapVectorStore:
             self._count = start_slot + n
             self._write_meta()
             return list(range(start_slot, start_slot + n))
+
+    def compact(self, active_slots: Sequence[int]) -> Dict[int, int]:
+        """Rewrite only active slots into a dense backing file, returning {old_slot: new_slot}."""
+        with self._lock:
+            self._refresh_meta_if_changed()
+            unique_valid = sorted({int(s) for s in active_slots if 0 <= int(s) < self._count})
+
+            if not unique_valid:
+                self._close_mmap()
+                if self.vectors_path.exists():
+                    with open(self.vectors_path, "wb") as fh:
+                        fh.flush()
+                self._count = 0
+                self._write_meta()
+                return {}
+
+            # Already densely packed from 0..N-1 with zero dead slots.
+            if len(unique_valid) == self._count and unique_valid[-1] == self._count - 1:
+                return {s: s for s in unique_valid}
+
+            mm = self._ensure_mmap()
+            if mm is None:
+                return {}
+
+            tmp_vec = self.vectors_path.parent / f"{self.vectors_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+            slots_arr = np.asarray(unique_valid, dtype=np.int64)
+            try:
+                with open(tmp_vec, "wb") as fh:
+                    for start in range(0, len(slots_arr), self._block_size):
+                        batch_slots = slots_arr[start : start + self._block_size]
+                        block = np.ascontiguousarray(mm[batch_slots], dtype=np.float16)
+                        fh.write(block.tobytes())
+                    fh.flush()
+            except Exception:
+                if tmp_vec.exists():
+                    try:
+                        tmp_vec.unlink()
+                    except OSError:
+                        pass
+                raise
+
+            # CRITICAL on Windows: close the active memmap handle BEFORE replacing the backing file.
+            self._close_mmap()
+            os.replace(tmp_vec, self.vectors_path)
+            self._count = len(unique_valid)
+            self._write_meta()
+            return {old_slot: new_slot for new_slot, old_slot in enumerate(unique_valid)}
 
     def search(
         self,

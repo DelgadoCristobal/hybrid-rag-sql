@@ -334,47 +334,48 @@ def run_ragbench_retrieval_benchmark(
         )
     chunks, questions, n_docs = load_ragbench_retrieval_set(subset=subset, split=split, max_questions=max_questions)
     target_db = Path(db_path) if db_path else (settings.storage_dir / f"ragbench_{subset}.db")
-    doc_index = HybridDocIndex(db_path=target_db)
-    if doc_index.count() != len(chunks):
-        doc_index.index_chunks(chunks)
-
     reranker = reranker or CrossEncoderReranker()
-    strategies: Dict[str, Callable[[str], List[Dict[str, Any]]]] = {
-        "dense": lambda q: doc_index.search_dense(q, top_k=5),
-        "bm25": lambda q: doc_index.search_bm25(q, top_k=5),
-        "hybrid_rrf": lambda q: doc_index.search_hybrid(q, dense_top_k=15, bm25_top_k=15, top_k=5),
-        "hybrid_reranked": lambda q: reranker.rerank(
-            q,
-            doc_index.search_hybrid(q, dense_top_k=15, bm25_top_k=15, top_k=20),
-            top_k=5,
-            strict_floor=False,
-        ),
-    }
-
-    if questions:
-        for fn in strategies.values():
-            fn(questions[0]["question"])
 
     per_strategy: Dict[str, Dict[str, Any]] = {}
     raw_rr: Dict[str, List[float]] = {}
     raw_r1: Dict[str, List[float]] = {}
     raw_r5: Dict[str, List[float]] = {}
 
-    for name, fn in strategies.items():
-        ranks: List[Optional[int]] = []
-        latencies: List[float] = []
-        for item in questions:
-            t0 = time.perf_counter()
-            hits = fn(item["question"])
-            latencies.append((time.perf_counter() - t0) * 1000.0)
-            ranks.append(any_gold_rank(item["expected_docs"], hits))
+    with HybridDocIndex(db_path=target_db) as doc_index:
+        if doc_index.count() != len(chunks):
+            doc_index.index_chunks(chunks)
 
-        metrics = compute_retrieval_metrics(ranks)
-        metrics["median_latency_ms"] = round(statistics.median(latencies), 2) if latencies else 0.0
-        per_strategy[name] = metrics
-        raw_rr[name] = [(1.0 / r) if r is not None else 0.0 for r in ranks]
-        raw_r1[name] = [1.0 if (r is not None and r <= 1) else 0.0 for r in ranks]
-        raw_r5[name] = [1.0 if (r is not None and r <= 5) else 0.0 for r in ranks]
+        strategies: Dict[str, Callable[[str], List[Dict[str, Any]]]] = {
+            "dense": lambda q: doc_index.search_dense(q, top_k=5),
+            "bm25": lambda q: doc_index.search_bm25(q, top_k=5),
+            "hybrid_rrf": lambda q: doc_index.search_hybrid(q, dense_top_k=15, bm25_top_k=15, top_k=5),
+            "hybrid_reranked": lambda q: reranker.rerank(
+                q,
+                doc_index.search_hybrid(q, dense_top_k=15, bm25_top_k=15, top_k=20),
+                top_k=5,
+                strict_floor=False,
+            ),
+        }
+
+        if questions:
+            for fn in strategies.values():
+                fn(questions[0]["question"])
+
+        for name, fn in strategies.items():
+            ranks: List[Optional[int]] = []
+            latencies: List[float] = []
+            for item in questions:
+                t0 = time.perf_counter()
+                hits = fn(item["question"])
+                latencies.append((time.perf_counter() - t0) * 1000.0)
+                ranks.append(any_gold_rank(item["expected_docs"], hits))
+
+            metrics = compute_retrieval_metrics(ranks)
+            metrics["median_latency_ms"] = round(statistics.median(latencies), 2) if latencies else 0.0
+            per_strategy[name] = metrics
+            raw_rr[name] = [(1.0 / r) if r is not None else 0.0 for r in ranks]
+            raw_r1[name] = [1.0 if (r is not None and r <= 1) else 0.0 for r in ranks]
+            raw_r5[name] = [1.0 if (r is not None and r <= 5) else 0.0 for r in ranks]
 
     stats_tests = apply_holm(
         [

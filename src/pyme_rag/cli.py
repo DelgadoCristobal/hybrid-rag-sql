@@ -10,6 +10,7 @@ from rich.panel import Panel
 from rich.table import Table
 import typer
 
+from pyme_rag.access import AccessContext
 from pyme_rag.assistant import PymeAssistant
 from pyme_rag.config import settings
 from pyme_rag.evaluation.benchmark import (
@@ -26,6 +27,27 @@ from pyme_rag.retrieval.doc_index import HybridDocIndex
 app = typer.Typer(name="pyme-rag", help="Pragmatic SMB RAG assistant (Hybrid Docs + Safe SQL).", add_completion=False)
 console = Console()
 _SUBSET_RE = re.compile(r"^[a-z0-9_-]+$")
+
+
+def _build_access_context(
+    *,
+    tenant: Optional[str],
+    department: Optional[str],
+    roles: Optional[str],
+    as_of: Optional[str],
+) -> AccessContext:
+    eff_tenant = tenant if tenant is not None else "default"
+    eff_roles = (
+        frozenset(r.strip() for r in roles.split(",") if r.strip())
+        if roles is not None
+        else frozenset({"public"})
+    )
+    eff_depts = (
+        frozenset(d.strip() for d in department.split(",") if d.strip())
+        if department is not None
+        else frozenset({"general"})
+    )
+    return AccessContext(tenant_id=eff_tenant, roles=eff_roles, departments=eff_depts, as_of=as_of)
 
 
 @app.command()
@@ -50,6 +72,11 @@ def ingest(
         "--infer-department/--no-infer-department",
         help="Infer document department and default role from top-level subdirectory names.",
     ),
+    allow_frontmatter_acl: bool = typer.Option(
+        False,
+        "--allow-frontmatter-acl/--no-allow-frontmatter-acl",
+        help="Trust Markdown YAML frontmatter ACL metadata (disabled by default).",
+    ),
 ) -> None:
     """Ingest documents into the hybrid SQLite index and tables into read-only SQLite."""
     parsed_roles = [r.strip() for r in roles.split(",") if r.strip()] if roles is not None else None
@@ -62,6 +89,7 @@ def ingest(
         effective_from=effective_from,
         expires_at=expires_at,
         infer_department_from_folders=infer_department,
+        allow_frontmatter_acl=allow_frontmatter_acl,
     )
     with HybridDocIndex() as doc_index:
         n_chunks = doc_index.index_chunks(chunks)
@@ -79,9 +107,21 @@ def ingest(
 def ask(
     question: str = typer.Argument(..., help="Business question to answer."),
     mode: str = typer.Option("auto", "--mode", "-m", help="Routing mode: auto | dense | hybrid | sql"),
+    tenant: Optional[str] = typer.Option(None, "--tenant", help="Caller tenant ID (default: 'default')."),
+    department: Optional[str] = typer.Option(
+        None, "--department", help="Comma-separated caller department(s) (default: 'general')."
+    ),
+    roles: Optional[str] = typer.Option(
+        None, "--roles", help="Comma-separated caller ACL role(s) (default: 'public')."
+    ),
+    as_of: Optional[str] = typer.Option(
+        None, "--as-of", help="Effective date for document validity checks (ISO YYYY-MM-DD)."
+    ),
 ) -> None:
     """Answer a question using Hybrid Docs, Read-Only SQL, or both."""
-    res = PymeAssistant().ask(question, mode=mode)
+    access = _build_access_context(tenant=tenant, department=department, roles=roles, as_of=as_of)
+    with HybridDocIndex() as doc_index:
+        res = PymeAssistant(doc_index=doc_index).ask(question, mode=mode, access=access)
     console.print(f"[bold magenta]Route:[/bold magenta] [bold cyan]{res.route.upper()}[/bold cyan]  |  Abstained: {res.abstained}\n")
     console.print(Panel(res.answer, title="Answer"))
 
@@ -113,7 +153,8 @@ def eval_retrieval(
     output: Path = typer.Option(Path("reports/retrieval_benchmark.md"), "--output", "-o"),
 ) -> None:
     """Run the $0 offline retrieval benchmark (Dense vs BM25 vs Hybrid RRF vs Hybrid + CE)."""
-    report = run_retrieval_benchmark(questions, HybridDocIndex())
+    with HybridDocIndex() as doc_index:
+        report = run_retrieval_benchmark(questions, doc_index)
     md = format_retrieval_markdown(report)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(md, encoding="utf-8")
@@ -151,7 +192,8 @@ def eval_qa(
     output: Path = typer.Option(Path("reports/qa_benchmark.json"), "--output", "-o"),
 ) -> None:
     """Run end-to-end QA benchmark (requires LLM API key or running Ollama)."""
-    payload = run_qa_benchmark(questions, PymeAssistant(), output_path=output)
+    with HybridDocIndex() as doc_index:
+        payload = run_qa_benchmark(questions, PymeAssistant(doc_index=doc_index), output_path=output)
     console.print(f"[green]Evaluated {payload['n_questions']} questions -> {output.resolve()}[/green]")
 
 

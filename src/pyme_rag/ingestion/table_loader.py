@@ -366,9 +366,13 @@ def get_schema_summary(
         if not tables:
             return "No tables indexed."
 
-    if question and len(tables) > max_tables:
-        table_cols = {t: [c[0] for c in meta[t]["columns"]] for t in tables}
-        tables = select_relevant_tables(question, table_cols, max_tables=max_tables)
+    cap = max(1, int(max_tables))
+    if len(tables) > cap:
+        if question and question.strip():
+            table_cols = {t: [c[0] for c in meta[t]["columns"]] for t in tables}
+            tables = select_relevant_tables(question, table_cols, max_tables=cap)
+        else:
+            tables = tables[:cap]
 
     parts: List[str] = []
     for table in tables:
