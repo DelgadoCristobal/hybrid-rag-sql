@@ -20,6 +20,9 @@ class Settings(BaseSettings):
     rerank_top_k: int = 4
     rerank_min_score: float = 0.0
     sql_max_rows: int = 50
+    sql_timeout_seconds: float = 2.0
+    sql_max_steps: int = 5_000_000
+    max_upload_bytes: int = 25 * 1024 * 1024
 
     @property
     def docs_db_path(self) -> Path:
