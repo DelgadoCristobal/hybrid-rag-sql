@@ -1,6 +1,6 @@
 """Typer CLI for pyme-rag-assistant."""
-import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -24,6 +24,7 @@ from pyme_rag.retrieval.doc_index import HybridDocIndex
 
 app = typer.Typer(name="pyme-rag", help="Pragmatic SMB RAG assistant (Hybrid Docs + Safe SQL).", add_completion=False)
 console = Console()
+_SUBSET_RE = re.compile(r"^[a-z0-9_-]+$")
 
 
 @app.command()
@@ -103,6 +104,8 @@ def eval_ragbench(
     output: Path = typer.Option(None, "--output", "-o", help="Output markdown path (defaults to reports/ragbench_<subset>.md)."),
 ) -> None:
     """Run the $0 offline retrieval benchmark on a real public enterprise dataset (RAGBench)."""
+    if not _SUBSET_RE.fullmatch(subset):
+        raise typer.BadParameter("Invalid subset name; must match ^[a-z0-9_-]+$.", param_hint="--subset")
     out_path = output or Path(f"reports/ragbench_{subset}.md")
     report = run_ragbench_retrieval_benchmark(subset=subset, split=split, max_questions=samples)
     md = format_retrieval_markdown(report)
@@ -126,7 +129,11 @@ def eval_qa(
 def ui(port: int = typer.Option(8501, "--port", "-p")) -> None:
     """Launch the minimal Streamlit demo UI."""
     ui_path = Path(__file__).with_name("ui.py")
-    subprocess.run([sys.executable, "-m", "streamlit", "run", str(ui_path), f"--server.port={port}"], check=False)
+    proc = subprocess.run(
+        [sys.executable, "-m", "streamlit", "run", str(ui_path), f"--server.port={port}"],
+        check=False,
+    )
+    raise typer.Exit(proc.returncode)
 
 
 if __name__ == "__main__":

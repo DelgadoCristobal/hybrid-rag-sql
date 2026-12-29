@@ -67,24 +67,26 @@ For 2-minute live demos (*Iberia Industrial Solutions*, B2B industrial distribut
 ## Quickstart & Reproducibility
 
 ```powershell
-# 1. Install dependencies
+# 1. Install package (editable) with optional UI & eval extras
 python -m venv .venv
 .venv\Scripts\activate
-pip install -r requirements.txt
+pip install -e ".[ui,eval]"
 
 # 2. Reproduce both real enterprise benchmarks ($0.00, zero API keys required)
-python -m pyme_rag.cli eval-ragbench --subset techqa --samples 100
-python -m pyme_rag.cli eval-ragbench --subset cuad --samples 100
+pyme-rag eval-ragbench --subset techqa --samples 100
+pyme-rag eval-ragbench --subset cuad --samples 100
 
 # 3. Ingest the operational demo (docs + CSV tables) and verify SQL queries
-python -m pyme_rag.cli ingest
-python -m pyme_rag.cli eval-retrieval
+pyme-rag ingest
+pyme-rag eval-retrieval
 
 # 4. Ask live questions or launch the Streamlit demo (requires LLM_MODEL key or Ollama)
 copy .env.example .env
-python -m pyme_rag.cli ask "Which SKUs are below minimum stock?"
-python -m pyme_rag.cli ui
+pyme-rag ask "Which SKUs are below minimum stock?"
+pyme-rag ui
 ```
+
+*(You can also invoke the CLI via `python -m pyme_rag.cli ...` without installing console scripts.)*
 
 ## Project Layout
 

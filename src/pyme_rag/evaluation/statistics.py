@@ -1,5 +1,5 @@
 """Paired non-parametric statistics (Wilcoxon signed-rank, Kerby r, Holm-Bonferroni, bootstrap CI)."""
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 import numpy as np
 import scipy.stats as stats
 

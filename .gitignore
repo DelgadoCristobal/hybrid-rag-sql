@@ -10,3 +10,6 @@ storage/
 reports/*.json
 reports/*.md
 .DS_Store
+*.egg-info/
+build/
+dist/
