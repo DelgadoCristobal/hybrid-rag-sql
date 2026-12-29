@@ -109,18 +109,38 @@ def chunk_markdown_sections(
     return chunks
 
 
-def load_document(path: Path, max_chars: int = 500) -> List[Chunk]:
+def _has_symlink_component(path: Path, root: Path) -> bool:
+    """Return True if path or any parent up to root is a symlink."""
+    cur = path
+    while True:
+        if cur.is_symlink():
+            return True
+        if cur == root or cur.parent == cur:
+            return False
+        cur = cur.parent
+
+
+def load_document(
+    path: Path,
+    max_chars: int = 500,
+    *,
+    doc_id: Optional[str] = None,
+    display_name: Optional[str] = None,
+) -> List[Chunk]:
     """Parse a single .md, .txt, .pdf, or .docx file into provenance-tagged chunks."""
     file_path = Path(path)
     if not file_path.exists():
         raise FileNotFoundError(f"Document not found: {file_path}")
 
     suffix = file_path.suffix.lower()
-    doc_id = file_path.stem
+    effective_filename = display_name if display_name is not None else file_path.name
+    effective_doc_id = doc_id if doc_id is not None else effective_filename
 
     if suffix in {".md", ".markdown", ".txt"}:
         text = file_path.read_text(encoding="utf-8", errors="replace")
-        return chunk_markdown_sections(text, doc_id=doc_id, filename=file_path.name, max_chars=max_chars)
+        return chunk_markdown_sections(
+            text, doc_id=effective_doc_id, filename=effective_filename, max_chars=max_chars
+        )
 
     if suffix == ".pdf":
         import fitz
@@ -134,8 +154,8 @@ def load_document(path: Path, max_chars: int = 500) -> List[Chunk]:
                 chunks.extend(
                     chunk_markdown_sections(
                         page_text,
-                        doc_id=doc_id,
-                        filename=file_path.name,
+                        doc_id=effective_doc_id,
+                        filename=effective_filename,
                         max_chars=max_chars,
                         page=page_num,
                         start_index=len(chunks),
@@ -161,18 +181,33 @@ def load_document(path: Path, max_chars: int = 500) -> List[Chunk]:
                 lines.append(f"### {txt}")
             else:
                 lines.append(txt)
-        return chunk_markdown_sections("\n\n".join(lines), doc_id=doc_id, filename=file_path.name, max_chars=max_chars)
+        return chunk_markdown_sections(
+            "\n\n".join(lines),
+            doc_id=effective_doc_id,
+            filename=effective_filename,
+            max_chars=max_chars,
+        )
 
     raise ValueError(f"Unsupported document extension '{suffix}' for {file_path.name}")
 
 
 def load_documents_from_dir(directory: Path, max_chars: int = 500) -> List[Chunk]:
-    """Load all supported documents from a directory in deterministic sorted order."""
+    """Recursively load all supported documents in deterministic sorted order, skipping symlinks."""
     base = Path(directory)
     if not base.exists():
         return []
+    candidates = sorted(
+        (
+            path
+            for path in base.rglob("*")
+            if not _has_symlink_component(path, base)
+            and path.is_file()
+            and path.suffix.lower() in SUPPORTED_DOC_EXTS
+        ),
+        key=lambda p: p.relative_to(base).as_posix(),
+    )
     all_chunks: List[Chunk] = []
-    for path in sorted(base.iterdir()):
-        if path.is_file() and path.suffix.lower() in SUPPORTED_DOC_EXTS:
-            all_chunks.extend(load_document(path, max_chars=max_chars))
+    for path in candidates:
+        rel_id = path.relative_to(base).as_posix()
+        all_chunks.extend(load_document(path, max_chars=max_chars, doc_id=rel_id, display_name=rel_id))
     return all_chunks

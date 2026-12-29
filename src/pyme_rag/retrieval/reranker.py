@@ -1,11 +1,13 @@
 """Cross-Encoder reranker with strict relevance floor for honest abstention."""
 import logging
+import threading
 from typing import Any, Dict, List, Optional
 
 from pyme_rag.config import settings
 
 logger = logging.getLogger(__name__)
 _ENCODER_CACHE: Dict[str, Any] = {}
+_ENCODER_CACHE_LOCK = threading.Lock()
 
 
 class CrossEncoderReranker:
@@ -18,13 +20,14 @@ class CrossEncoderReranker:
     def _get_encoder(self):
         if self._encoder is not None:
             return self._encoder
-        if self.model_name not in _ENCODER_CACHE:
-            import torch
-            from sentence_transformers import CrossEncoder
+        with _ENCODER_CACHE_LOCK:
+            if self.model_name not in _ENCODER_CACHE:
+                import torch
+                from sentence_transformers import CrossEncoder
 
-            device = "cuda" if torch.cuda.is_available() else "cpu"
-            _ENCODER_CACHE[self.model_name] = CrossEncoder(self.model_name, device=device)
-        self._encoder = _ENCODER_CACHE[self.model_name]
+                device = "cuda" if torch.cuda.is_available() else "cpu"
+                _ENCODER_CACHE[self.model_name] = CrossEncoder(self.model_name, device=device)
+            self._encoder = _ENCODER_CACHE[self.model_name]
         return self._encoder
 
     def rerank(

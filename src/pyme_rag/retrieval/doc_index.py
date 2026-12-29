@@ -5,7 +5,9 @@ import math
 from pathlib import Path
 import re
 import sqlite3
+import threading
 from typing import Any, Dict, List, Optional, Sequence
+import unicodedata
 
 import numpy as np
 
@@ -14,12 +16,20 @@ from pyme_rag.ingestion.doc_loader import Chunk
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+(?:[-_][a-z0-9]+)*", re.IGNORECASE)
 _ENCODER_CACHE: Dict[str, Any] = {}
+_ENCODER_CACHE_LOCK = threading.Lock()
+
+
+def _fold_diacritics(text: str) -> str:
+    """Fold Unicode diacritics via NFKD normalization, stripping combining marks (Mn)."""
+    normalized = unicodedata.normalize("NFKD", text or "")
+    return "".join(ch for ch in normalized if unicodedata.category(ch) != "Mn")
 
 
 def tokenize_for_bm25(text: str) -> List[str]:
-    """Tokenize text preserving codes like 'np-101' while also emitting split sub-tokens."""
+    """Tokenize text folding diacritics and preserving codes like 'cm-100' while emitting split sub-tokens."""
+    folded = _fold_diacritics(text).lower()
     tokens: List[str] = []
-    for raw in _TOKEN_RE.findall((text or "").lower()):
+    for raw in _TOKEN_RE.findall(folded):
         tokens.append(raw)
         if "-" in raw or "_" in raw:
             parts = [p for p in re.split(r"[-_]", raw) if p]
@@ -29,11 +39,12 @@ def tokenize_for_bm25(text: str) -> List[str]:
 
 
 def _default_encoder(model_name: str):
-    if model_name not in _ENCODER_CACHE:
-        from sentence_transformers import SentenceTransformer
+    with _ENCODER_CACHE_LOCK:
+        if model_name not in _ENCODER_CACHE:
+            from sentence_transformers import SentenceTransformer
 
-        _ENCODER_CACHE[model_name] = SentenceTransformer(model_name)
-    return _ENCODER_CACHE[model_name]
+            _ENCODER_CACHE[model_name] = SentenceTransformer(model_name)
+        return _ENCODER_CACHE[model_name]
 
 
 def _normalize_rows(matrix: np.ndarray) -> np.ndarray:
@@ -80,6 +91,7 @@ class HybridDocIndex:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.embedding_model = embedding_model or settings.embedding_model
         self._encoder = encoder
+        self._lock = threading.RLock()
         self._init_schema()
         self._cache_dirty = True
         self._records: List[Dict[str, Any]] = []
@@ -102,7 +114,7 @@ class HybridDocIndex:
         return _normalize_rows(arr)
 
     def _init_schema(self) -> None:
-        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+        with closing(sqlite3.connect(self.db_path, timeout=30.0)) as conn, conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS chunks (
@@ -123,131 +135,155 @@ class HybridDocIndex:
         """Idempotently replace chunks for every doc_id present in `chunks`."""
         if not chunks:
             return 0
-        doc_ids = sorted({c.doc_id for c in chunks})
-        embeddings = self._encode([c.text for c in chunks])
-        rows = [
-            (
-                c.chunk_id,
-                c.doc_id,
-                c.filename,
-                c.section,
-                c.page,
-                c.chunk_index,
-                c.text,
-                embeddings[i].tobytes(),
-            )
-            for i, c in enumerate(chunks)
-        ]
-        with closing(sqlite3.connect(self.db_path)) as conn, conn:
-            conn.executemany("DELETE FROM chunks WHERE doc_id = ?", [(d,) for d in doc_ids])
-            conn.executemany(
-                """
-                INSERT INTO chunks (chunk_id, doc_id, filename, section, page, chunk_index, text, embedding)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                rows,
-            )
-        self._cache_dirty = True
-        return len(rows)
+        seen_ids: set[str] = set()
+        duplicate_ids: List[str] = []
+        for chunk in chunks:
+            if chunk.chunk_id in seen_ids:
+                duplicate_ids.append(chunk.chunk_id)
+            else:
+                seen_ids.add(chunk.chunk_id)
+        if duplicate_ids:
+            sample = ", ".join(sorted(set(duplicate_ids))[:5])
+            raise ValueError(f"Duplicate chunk_id(s) detected in batch: {sample}")
+
+        with self._lock:
+            doc_ids = sorted({c.doc_id for c in chunks})
+            embeddings = self._encode([c.text for c in chunks])
+            rows = [
+                (
+                    c.chunk_id,
+                    c.doc_id,
+                    c.filename,
+                    c.section,
+                    c.page,
+                    c.chunk_index,
+                    c.text,
+                    embeddings[i].tobytes(),
+                )
+                for i, c in enumerate(chunks)
+            ]
+            with closing(sqlite3.connect(self.db_path, timeout=30.0)) as conn, conn:
+                conn.executemany("DELETE FROM chunks WHERE doc_id = ?", [(d,) for d in doc_ids])
+                conn.executemany(
+                    """
+                    INSERT INTO chunks (chunk_id, doc_id, filename, section, page, chunk_index, text, embedding)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    rows,
+                )
+            self._cache_dirty = True
+            return len(rows)
 
     def count(self) -> int:
-        with closing(sqlite3.connect(self.db_path)) as conn:
-            return int(conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0])
+        with self._lock:
+            with closing(sqlite3.connect(self.db_path, timeout=30.0)) as conn:
+                with closing(conn.execute("SELECT COUNT(*) FROM chunks")) as cur:
+                    return int(cur.fetchone()[0])
 
     def list_documents(self) -> List[Dict[str, Any]]:
-        with closing(sqlite3.connect(self.db_path)) as conn:
-            rows = conn.execute(
-                "SELECT doc_id, filename, COUNT(*) FROM chunks GROUP BY doc_id, filename ORDER BY filename"
-            ).fetchall()
+        with self._lock:
+            with closing(sqlite3.connect(self.db_path, timeout=30.0)) as conn:
+                with closing(
+                    conn.execute(
+                        "SELECT doc_id, filename, COUNT(*) FROM chunks GROUP BY doc_id, filename ORDER BY filename"
+                    )
+                ) as cur:
+                    rows = cur.fetchall()
         return [{"doc_id": r[0], "filename": r[1], "chunks": r[2]} for r in rows]
 
     def _ensure_loaded(self) -> None:
-        if not self._cache_dirty:
-            return
-        with closing(sqlite3.connect(self.db_path)) as conn:
-            rows = conn.execute(
-                "SELECT chunk_id, doc_id, filename, section, page, chunk_index, text, embedding "
-                "FROM chunks ORDER BY doc_id, chunk_index"
-            ).fetchall()
+        with self._lock:
+            if not self._cache_dirty:
+                return
+            with closing(sqlite3.connect(self.db_path, timeout=30.0)) as conn:
+                with closing(
+                    conn.execute(
+                        "SELECT chunk_id, doc_id, filename, section, page, chunk_index, text, embedding "
+                        "FROM chunks ORDER BY doc_id, chunk_index"
+                    )
+                ) as cur:
+                    rows = cur.fetchall()
 
-        records: List[Dict[str, Any]] = []
-        embs: List[np.ndarray] = []
-        tf_list: List[Counter] = []
-        doc_lens: List[int] = []
-        df: Dict[str, int] = {}
+            records: List[Dict[str, Any]] = []
+            embs: List[np.ndarray] = []
+            tf_list: List[Counter] = []
+            doc_lens: List[int] = []
+            df: Dict[str, int] = {}
 
-        for cid, doc_id, fname, sec, page, cidx, text, blob in rows:
-            records.append(
-                {
-                    "chunk_id": cid,
-                    "doc_id": doc_id,
-                    "filename": fname,
-                    "section": sec,
-                    "page": page,
-                    "chunk_index": cidx,
-                    "text": text,
-                }
-            )
-            embs.append(np.frombuffer(blob, dtype=np.float32))
-            toks = tokenize_for_bm25(text)
-            counts = Counter(toks)
-            tf_list.append(counts)
-            doc_lens.append(len(toks))
-            for term in counts:
-                df[term] = df.get(term, 0) + 1
+            for cid, doc_id, fname, sec, page, cidx, text, blob in rows:
+                records.append(
+                    {
+                        "chunk_id": cid,
+                        "doc_id": doc_id,
+                        "filename": fname,
+                        "section": sec,
+                        "page": page,
+                        "chunk_index": cidx,
+                        "text": text,
+                    }
+                )
+                embs.append(np.frombuffer(blob, dtype=np.float32))
+                toks = tokenize_for_bm25(text)
+                counts = Counter(toks)
+                tf_list.append(counts)
+                doc_lens.append(len(toks))
+                for term in counts:
+                    df[term] = df.get(term, 0) + 1
 
-        self._records = records
-        self._matrix = _normalize_rows(np.vstack(embs)) if embs else None
-        self._tf = tf_list
-        self._doc_lens = doc_lens
-        self._avg_len = (sum(doc_lens) / len(doc_lens)) if doc_lens else 0.0
-        self._df = df
-        self._cache_dirty = False
+            self._records = records
+            self._matrix = _normalize_rows(np.vstack(embs)) if embs else None
+            self._tf = tf_list
+            self._doc_lens = doc_lens
+            self._avg_len = (sum(doc_lens) / len(doc_lens)) if doc_lens else 0.0
+            self._df = df
+            self._cache_dirty = False
 
     def search_dense(self, query: str, top_k: int = 10) -> List[Dict[str, Any]]:
         if not query or not query.strip() or top_k <= 0:
             return []
-        self._ensure_loaded()
-        if self._matrix is None or not self._records:
-            return []
-        q_vec = self._encode([query])[0]
-        sims = self._matrix @ q_vec
-        k = min(top_k, len(self._records))
-        top_idx = np.argsort(-sims)[:k]
-        return [
-            {**self._records[int(i)], "score": round(float(sims[int(i)]), 6), "retrieval_method": "dense"}
-            for i in top_idx
-        ]
+        with self._lock:
+            self._ensure_loaded()
+            if self._matrix is None or not self._records:
+                return []
+            q_vec = self._encode([query])[0]
+            sims = self._matrix @ q_vec
+            k = min(top_k, len(self._records))
+            top_idx = np.argsort(-sims)[:k]
+            return [
+                {**self._records[int(i)], "score": round(float(sims[int(i)]), 6), "retrieval_method": "dense"}
+                for i in top_idx
+            ]
 
     def search_bm25(self, query: str, top_k: int = 10, k1: float = 1.5, b: float = 0.75) -> List[Dict[str, Any]]:
         if not query or not query.strip() or top_k <= 0:
             return []
-        self._ensure_loaded()
-        n_docs = len(self._records)
-        if n_docs == 0 or self._avg_len <= 0:
-            return []
-        q_terms = tokenize_for_bm25(query)
-        if not q_terms:
-            return []
+        with self._lock:
+            self._ensure_loaded()
+            n_docs = len(self._records)
+            if n_docs == 0 or self._avg_len <= 0:
+                return []
+            q_terms = tokenize_for_bm25(query)
+            if not q_terms:
+                return []
 
-        scores = [0.0] * n_docs
-        for term in q_terms:
-            df_t = self._df.get(term, 0)
-            if df_t == 0:
-                continue
-            idf = math.log(1.0 + (n_docs - df_t + 0.5) / (df_t + 0.5))
-            for i, counts in enumerate(self._tf):
-                freq = counts.get(term, 0)
-                if freq == 0:
+            scores = [0.0] * n_docs
+            for term in q_terms:
+                df_t = self._df.get(term, 0)
+                if df_t == 0:
                     continue
-                denom = freq + k1 * (1.0 - b + b * self._doc_lens[i] / self._avg_len)
-                scores[i] += idf * (freq * (k1 + 1.0)) / denom
+                idf = math.log(1.0 + (n_docs - df_t + 0.5) / (df_t + 0.5))
+                for i, counts in enumerate(self._tf):
+                    freq = counts.get(term, 0)
+                    if freq == 0:
+                        continue
+                    denom = freq + k1 * (1.0 - b + b * self._doc_lens[i] / self._avg_len)
+                    scores[i] += idf * (freq * (k1 + 1.0)) / denom
 
-        ranked = sorted(((i, s) for i, s in enumerate(scores) if s > 0.0), key=lambda x: x[1], reverse=True)
-        return [
-            {**self._records[i], "score": round(s, 6), "retrieval_method": "bm25"}
-            for i, s in ranked[:top_k]
-        ]
+            ranked = sorted(((i, s) for i, s in enumerate(scores) if s > 0.0), key=lambda x: x[1], reverse=True)
+            return [
+                {**self._records[i], "score": round(s, 6), "retrieval_method": "bm25"}
+                for i, s in ranked[:top_k]
+            ]
 
     def search_hybrid(
         self,
@@ -258,6 +294,7 @@ class HybridDocIndex:
         rrf_k: int = 60,
         top_k: int = 10,
     ) -> List[Dict[str, Any]]:
-        dense_hits = self.search_dense(query, top_k=dense_top_k)
-        bm25_hits = self.search_bm25(query, top_k=bm25_top_k)
-        return reciprocal_rank_fusion([dense_hits, bm25_hits], rrf_k=rrf_k, top_k=top_k)
+        with self._lock:
+            dense_hits = self.search_dense(query, top_k=dense_top_k)
+            bm25_hits = self.search_bm25(query, top_k=bm25_top_k)
+            return reciprocal_rank_fusion([dense_hits, bm25_hits], rrf_k=rrf_k, top_k=top_k)

@@ -1,12 +1,11 @@
 """Offline retrieval benchmark, SQL reference verifier, and optional end-to-end QA benchmark."""
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import statistics
 import time
 from typing import Any, Callable, Dict, List, Optional
 
 from pyme_rag.assistant import PymeAssistant
-from pyme_rag.config import settings
 from pyme_rag.evaluation.statistics import apply_holm, compare_paired
 from pyme_rag.retrieval.doc_index import HybridDocIndex
 from pyme_rag.retrieval.reranker import CrossEncoderReranker
@@ -14,11 +13,20 @@ from pyme_rag.retrieval.sql_engine import execute_readonly
 
 
 def _doc_rank(expected_doc: str, items: List[Dict[str, Any]]) -> Optional[int]:
-    target = expected_doc.lower().replace(".md", "").strip()
+    target = expected_doc.replace("\\", "/").strip().lower()
+    if not target:
+        return None
+    target_has_ext = bool(PurePosixPath(target).suffix)
     for rank, item in enumerate(items, start=1):
-        cid = str(item.get("doc_id") or item.get("filename") or "").lower().replace(".md", "").strip()
-        if cid == target:
+        raw_id = str(item.get("doc_id") or item.get("filename") or "").replace("\\", "/").strip().lower()
+        if not raw_id:
+            continue
+        if raw_id == target:
             return rank
+        if not target_has_ext:
+            raw_no_ext = PurePosixPath(raw_id).with_suffix("").as_posix()
+            if raw_no_ext == target:
+                return rank
     return None
 
 
