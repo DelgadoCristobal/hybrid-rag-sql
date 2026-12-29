@@ -4,6 +4,7 @@ import hashlib
 from pathlib import Path, PurePosixPath
 import sqlite3
 import subprocess
+import sys
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -13,6 +14,7 @@ from typer.testing import CliRunner
 
 from pyme_rag.assistant import PymeAssistant, SYNTH_SYSTEM_PROMPT
 from pyme_rag.cli import app
+from pyme_rag.config import settings
 from pyme_rag.evaluation.benchmark import _doc_rank
 from pyme_rag.ingestion.doc_loader import Chunk, chunk_markdown_sections, load_document, load_documents_from_dir
 from pyme_rag.ingestion.table_loader import (
@@ -179,11 +181,89 @@ def test_crit03_blocks_recursive_cte_and_aborts_runaway_query(tmp_path):
         conn.close()
 
     runaway_sql = "SELECT COUNT(*) FROM nums a, nums b, nums c, nums d"
-    with pytest.raises(TimeoutError):
-        execute_readonly(db_path, runaway_sql, timeout_seconds=0.05)
+    with pytest.raises(TimeoutError, match="execution timeout"):
+        execute_readonly(db_path, runaway_sql, timeout_seconds=0.05, max_steps=100_000_000)
 
-    with pytest.raises(TimeoutError):
+    with pytest.raises(TimeoutError, match="step limit"):
         execute_readonly(db_path, runaway_sql, timeout_seconds=10.0, max_steps=20_000)
+
+
+def test_crit03_recursive_cte_without_recursive_keyword_blocked_by_authorizer(tmp_path):
+    db_path = tmp_path / "rec.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("CREATE TABLE t (id INT)")
+        conn.commit()
+    finally:
+        conn.close()
+
+    stealth_recursive = "WITH cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt) SELECT * FROM cnt"
+    with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
+        execute_readonly(db_path, stealth_recursive)
+
+
+def test_m1_positive_analytics_sql_and_replace_memory_bomb_blocked(tmp_path):
+    db_path = tmp_path / "analytics.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("CREATE TABLE products (sku TEXT, category TEXT, unit_price REAL)")
+        conn.execute("CREATE TABLE sales (sku TEXT, qty INT)")
+        conn.executemany(
+            "INSERT INTO products VALUES (?, ?, ?)",
+            [
+                ("NP-101", "pumps", 100.0),
+                ("NP-202", "pumps", 250.0),
+                ("CM-501", "custom", 50.0),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO sales VALUES (?, ?)",
+            [
+                ("NP-101", 3),
+                ("NP-202", 2),
+                ("CM-501", 1),
+            ],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    analytics_sql = """
+    WITH joined AS (
+        SELECT
+            REPLACE(p.sku, '-', '_') AS clean_sku,
+            p.category,
+            CAST(s.qty AS REAL) * p.unit_price AS line_total,
+            CASE WHEN s.qty >= 2 THEN 'bulk' ELSE 'single' END AS tier
+        FROM products p
+        JOIN sales s ON s.sku = p.sku
+        WHERE p.sku LIKE 'NP-%'
+    )
+    SELECT clean_sku, tier, SUM(line_total) AS total_rev
+    FROM joined
+    GROUP BY clean_sku, tier
+    HAVING SUM(line_total) >= 300
+    ORDER BY clean_sku
+    """
+    res = execute_readonly(db_path, analytics_sql)
+    assert res["columns"] == ["clean_sku", "tier", "total_rev"]
+    assert res["rows"] == [
+        ["NP_101", "bulk", 300.0],
+        ["NP_202", "bulk", 500.0],
+    ]
+
+    # REPLACE outside scalar function syntax remains rejected.
+    with pytest.raises(ValueError):
+        validate_readonly_sql("REPLACE INTO sales VALUES ('NP-101', 99)")
+    with pytest.raises(ValueError, match="REPLACE"):
+        validate_readonly_sql("SELECT 1 /* ok */ REPLACE INTO sales VALUES ('X', 1)")
+
+    # 8-nested REPLACE() expansion bomb exceeds SQLITE_LIMIT_LENGTH (1_000_000 bytes).
+    expr = "'aaaaaaaaaa'"
+    for _ in range(8):
+        expr = f"REPLACE({expr}, 'a', 'aaaaaaaaaa')"
+    with pytest.raises((sqlite3.DataError, sqlite3.OperationalError)):
+        execute_readonly(db_path, f"SELECT {expr}")
 
 
 # --- HIGH-08: Quote-aware SQL lexer preserves literals & rejects injections ---
@@ -382,6 +462,43 @@ def test_high05_recursive_collision_free_ingestion_and_duplicate_chunk_id(tmp_pa
         idx.index_chunks([dup, dup])
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows NTFS junction test")
+def test_m2_windows_ntfs_junction_skipped_inside_root_and_allowed_as_root(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.md").write_text("# Secret\nOutside root.", encoding="utf-8")
+
+    real_docs = tmp_path / "real_docs"
+    real_docs.mkdir()
+    (real_docs / "local.md").write_text("# Local\nAllowed document.", encoding="utf-8")
+
+    inner_junction = real_docs / "linked_outside"
+    proc_inner = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(inner_junction), str(outside)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_inner.returncode == 0, proc_inner.stderr
+
+    # Inner NTFS junction pointing outside root must be skipped.
+    chunks = load_documents_from_dir(real_docs)
+    assert {c.doc_id for c in chunks} == {"local.md"}
+
+    # Junctioned root directory itself should still load its own non-link files (while still skipping inner junctions).
+    root_junction = tmp_path / "root_link"
+    proc_root = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(root_junction), str(real_docs)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_root.returncode == 0, proc_root.stderr
+
+    root_chunks = load_documents_from_dir(root_junction)
+    assert {c.doc_id for c in root_chunks} == {"local.md"}
+
+
 # --- HIGH-07: No SQLite handle leaks on failed load & thread-safe HybridDocIndex ---
 
 
@@ -433,24 +550,40 @@ def test_med03_identifier_sanitization_and_embedded_quote_schema(tmp_path):
     assert sanitize_identifier("Año") == "ano"
     assert sanitize_identifier("Dirección") == "direccion"
     assert sanitize_identifier("Order") == "col_order"
-    assert sanitize_columns(["Año", "Dirección", "Precio (€)", "Precio ($)", "Order"]) == [
+    assert sanitize_identifier("Update") == "col_update"
+    assert sanitize_identifier("Delete") == "col_delete"
+    assert sanitize_columns(["Año", "Dirección", "Precio (€)", "Precio ($)", "Order", "Update", "Delete"]) == [
         "ano",
         "direccion",
         "precio",
         "precio_2",
         "col_order",
+        "col_update",
+        "col_delete",
     ]
 
     csv_path = tmp_path / "ventas.csv"
     pd.DataFrame(
-        [{"Año": 2026, "Dirección": "Madrid", "Precio (€)": 10.5, "Precio ($)": 11.2, "Order": 1}]
+        [
+            {
+                "Año": 2026,
+                "Dirección": "Madrid",
+                "Precio (€)": 10.5,
+                "Precio ($)": 11.2,
+                "Order": 1,
+                "Update": "2026-01-01",
+                "Delete": 0,
+            }
+        ]
     ).to_csv(csv_path, index=False)
     db_path = tmp_path / "ventas.db"
     counts = load_table_file(csv_path, db_path)
     assert counts == {"ventas": 1}
 
-    res = execute_readonly(db_path, "SELECT ano, direccion, precio, precio_2, col_order FROM ventas")
-    assert res["rows"] == [[2026, "Madrid", 10.5, 11.2, 1]]
+    res = execute_readonly(
+        db_path, "SELECT ano, direccion, precio, precio_2, col_order, col_update, col_delete FROM ventas"
+    )
+    assert res["rows"] == [[2026, "Madrid", 10.5, 11.2, 1, "2026-01-01", 0]]
 
     # Embedded double quote in SQLite table and column names handled safely in get_schema_summary.
     quote_db = tmp_path / "quoted.db"
@@ -480,3 +613,16 @@ def test_med11_cli_rejects_traversal_subset_and_propagates_ui_exit_code(monkeypa
     monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: fake_proc)
     ui_result = runner.invoke(app, ["ui"])
     assert ui_result.exit_code == 7
+
+
+def test_l3_streamlit_ui_apptest_smoke(tmp_path, monkeypatch):
+    pytest.importorskip("streamlit")
+    from streamlit.testing.v1 import AppTest
+
+    monkeypatch.setattr(settings, "storage_dir", tmp_path)
+    ui_path = Path(__file__).resolve().parent.parent / "src" / "pyme_rag" / "ui.py"
+    at = AppTest.from_file(str(ui_path))
+    at.run(timeout=15)
+    assert not at.exception
+    assert len(at.title) == 1
+    assert "PYME RAG Assistant" in at.title[0].value

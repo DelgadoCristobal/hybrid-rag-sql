@@ -109,15 +109,20 @@ def chunk_markdown_sections(
     return chunks
 
 
+def _is_link_or_junction(path: Path) -> bool:
+    """Return True if path is a symlink or a Windows NTFS directory junction."""
+    is_junction_fn = getattr(path, "is_junction", None)
+    return path.is_symlink() or bool(callable(is_junction_fn) and is_junction_fn())
+
+
 def _has_symlink_component(path: Path, root: Path) -> bool:
-    """Return True if path or any parent up to root is a symlink."""
+    """Return True if path or any parent strictly beneath root is a symlink or NTFS junction."""
     cur = path
-    while True:
-        if cur.is_symlink():
+    while cur != root and cur.parent != cur:
+        if _is_link_or_junction(cur):
             return True
-        if cur == root or cur.parent == cur:
-            return False
         cur = cur.parent
+    return False
 
 
 def load_document(
@@ -192,16 +197,18 @@ def load_document(
 
 
 def load_documents_from_dir(directory: Path, max_chars: int = 500) -> List[Chunk]:
-    """Recursively load all supported documents in deterministic sorted order, skipping symlinks."""
+    """Recursively load all supported documents in deterministic sorted order, skipping symlinks and junctions."""
     base = Path(directory)
     if not base.exists():
         return []
+    resolved_base = base.resolve()
     candidates = sorted(
         (
             path
             for path in base.rglob("*")
             if not _has_symlink_component(path, base)
             and path.is_file()
+            and path.resolve().is_relative_to(resolved_base)
             and path.suffix.lower() in SUPPORTED_DOC_EXTS
         ),
         key=lambda p: p.relative_to(base).as_posix(),

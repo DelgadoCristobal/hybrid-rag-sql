@@ -273,9 +273,17 @@ def validate_readonly_sql(raw_sql: str) -> str:
     if first_kind != "WORD" or first_val.upper() not in {"SELECT", "WITH"}:
         raise ValueError("Only SELECT or WITH read-only queries are allowed.")
 
-    for kind, val, _ in tokens:
-        if kind == "WORD" and val.upper() in _FORBIDDEN_KEYWORDS:
-            raise ValueError(f"Query contains forbidden write or administrative SQL keyword: {val.upper()}.")
+    for idx, (kind, val, _) in enumerate(tokens):
+        if kind != "WORD":
+            continue
+        upper = val.upper()
+        if upper == "REPLACE":
+            is_scalar_call = idx + 1 < len(tokens) and tokens[idx + 1][0] == "OTHER" and tokens[idx + 1][1] == "("
+            if not is_scalar_call:
+                raise ValueError("Query contains forbidden write or administrative SQL keyword: REPLACE.")
+            continue
+        if upper in _FORBIDDEN_KEYWORDS:
+            raise ValueError(f"Query contains forbidden write or administrative SQL keyword: {upper}.")
 
     return cleaned_sql.strip()
 
@@ -322,26 +330,32 @@ def execute_readonly(
     deadline = time.monotonic() + timeout
     max_ticks = max(1, step_cap // _PROGRESS_STEP_INTERVAL)
     ticks = 0
-    aborted = False
+    abort_reason: Optional[str] = None
 
     def _progress_cb() -> int:
-        nonlocal ticks, aborted
+        nonlocal ticks, abort_reason
         ticks += 1
-        if ticks > max_ticks or time.monotonic() > deadline:
-            aborted = True
+        if ticks > max_ticks:
+            abort_reason = "step_limit"
+            return 1
+        if time.monotonic() > deadline:
+            abort_reason = "timeout"
             return 1
         return 0
 
     with closing(open_readonly_sqlite(path)) as conn:
         try:
+            conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1_000_000)
             conn.set_authorizer(_readonly_authorizer)
             conn.set_progress_handler(_progress_cb, _PROGRESS_STEP_INTERVAL)
             with closing(conn.execute(safe_sql)) as cur:
                 columns = [d[0] for d in (cur.description or [])]
                 fetched = cur.fetchmany(limit + 1)
         except sqlite3.OperationalError:
-            if aborted:
-                raise TimeoutError(f"SQL query exceeded execution limit ({timeout:.2f}s).") from None
+            if abort_reason == "step_limit":
+                raise TimeoutError(f"SQL query exceeded execution step limit ({step_cap} VM steps).") from None
+            if abort_reason == "timeout":
+                raise TimeoutError(f"SQL query exceeded execution timeout ({timeout:.2f}s).") from None
             raise
         finally:
             conn.set_progress_handler(None, 0)
