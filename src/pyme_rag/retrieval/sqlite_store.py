@@ -1,0 +1,567 @@
+"""SQLite WAL + FTS5 document store with fail-closed ACL and date-validity pre-filtering."""
+from collections import OrderedDict
+from contextlib import closing
+from pathlib import Path
+import re
+import sqlite3
+import threading
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+import unicodedata
+
+import numpy as np
+
+from pyme_rag.access import AccessContext, UNRESTRICTED_DEPARTMENTS
+from pyme_rag.ingestion.doc_loader import Chunk
+
+_TOKEN_RE = re.compile(r"[a-z0-9]+(?:[-_][a-z0-9]+)*", re.IGNORECASE)
+_SLOT_CACHE_MAX_ENTRIES = 16
+
+
+def fold_diacritics(text: str) -> str:
+    """Fold Unicode diacritics via NFKD normalization, stripping combining marks (Mn)."""
+    normalized = unicodedata.normalize("NFKD", text or "")
+    return "".join(ch for ch in normalized if unicodedata.category(ch) != "Mn")
+
+
+def tokenize_for_bm25(text: str) -> List[str]:
+    """Tokenize text folding diacritics and preserving codes like 'cm-100' while emitting split sub-tokens."""
+    folded = fold_diacritics(text).lower()
+    tokens: List[str] = []
+    for raw in _TOKEN_RE.findall(folded):
+        tokens.append(raw)
+        if "-" in raw or "_" in raw:
+            parts = [p for p in re.split(r"[-_]", raw) if p]
+            if len(parts) > 1:
+                tokens.extend(parts)
+    return tokens
+
+
+def build_fts5_match_query(
+    query: str,
+    *,
+    include_subtokens: bool = False,
+    operator: str = "OR",
+) -> str:
+    """Build a safe FTS5 MATCH expression from user text, quoting every token."""
+    if include_subtokens:
+        raw_tokens = tokenize_for_bm25(query)
+    else:
+        raw_tokens = _TOKEN_RE.findall(fold_diacritics(query).lower())
+    tokens = list(dict.fromkeys(raw_tokens))
+    if not tokens:
+        return ""
+    quoted = ['"' + tok.replace('"', '""') + '"' for tok in tokens]
+    joiner = " " if operator.upper() == "AND" else " OR "
+    return joiner.join(quoted)
+
+
+def _configure_connection(conn: sqlite3.Connection) -> None:
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA synchronous = NORMAL")
+    conn.execute("PRAGMA busy_timeout = 5000")
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA temp_store = MEMORY")
+    conn.execute("PRAGMA cache_size = -64000")
+
+
+def _build_acl_where(access: AccessContext, *, alias: str = "c") -> Tuple[str, List[Any]]:
+    """Build parameterized SQL WHERE clause and params enforcing fail-closed AccessContext."""
+    as_of = access.effective_date()
+    clauses = [
+        f"{alias}.tenant_id = ?",
+        f"({alias}.effective_from IS NULL OR {alias}.effective_from <= ?)",
+        f"({alias}.expires_at IS NULL OR {alias}.expires_at >= ?)",
+    ]
+    params: List[Any] = [access.tenant_id, as_of, as_of]
+
+    if not access.is_admin:
+        allowed_depts = sorted(UNRESTRICTED_DEPARTMENTS | access.departments)
+        dept_placeholders = ",".join("?" for _ in allowed_depts)
+        clauses.append(f"{alias}.department IN ({dept_placeholders})")
+        params.extend(allowed_depts)
+
+        roles_sorted = sorted(access.roles)
+        role_placeholders = ",".join("?" for _ in roles_sorted)
+        clauses.append(
+            f"EXISTS (SELECT 1 FROM chunk_acls a WHERE a.chunk_rowid = {alias}.id AND a.role IN ({role_placeholders}))"
+        )
+        params.extend(roles_sorted)
+
+    return " AND ".join(clauses), params
+
+
+def _row_to_chunk_dict(row: Tuple[Any, ...]) -> Dict[str, Any]:
+    return {
+        "id": int(row[0]),
+        "chunk_id": row[1],
+        "doc_id": row[2],
+        "source_path": row[3],
+        "filename": row[4],
+        "section": row[5],
+        "page": row[6],
+        "chunk_index": int(row[7]),
+        "text": row[8],
+        "tenant_id": row[9],
+        "department": row[10],
+        "effective_from": row[11],
+        "expires_at": row[12],
+    }
+
+
+class SQLiteDocumentStore:
+    """SQLite WAL + external-content FTS5 document store with ACL pre-filtering."""
+
+    def __init__(
+        self,
+        db_path: Path,
+        *,
+        legacy_embedding_migrator: Optional[Callable[[np.ndarray], List[int]]] = None,
+    ):
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn: Optional[sqlite3.Connection] = None
+        self._legacy_embedding_migrator = legacy_embedding_migrator
+        self._mutation_seq: int = 0
+        self._slot_cache: "OrderedDict[Tuple[Any, ...], Tuple[np.ndarray, np.ndarray]]" = OrderedDict()
+        self.init_schema()
+
+    def _get_conn(self) -> sqlite3.Connection:
+        if self._conn is None:
+            conn = sqlite3.connect(self.db_path, timeout=30.0, check_same_thread=False)
+            _configure_connection(conn)
+            self._conn = conn
+        return self._conn
+
+    def _create_v2_schema(self, conn: sqlite3.Connection) -> None:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS chunks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chunk_id TEXT UNIQUE NOT NULL,
+                doc_id TEXT NOT NULL,
+                source_path TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                section TEXT NOT NULL DEFAULT '',
+                page INTEGER,
+                chunk_index INTEGER NOT NULL,
+                text TEXT NOT NULL,
+                tenant_id TEXT NOT NULL DEFAULT 'default',
+                department TEXT NOT NULL DEFAULT 'general',
+                effective_from TEXT,
+                expires_at TEXT,
+                vec_slot INTEGER
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_chunks_doc_id ON chunks(doc_id)")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_chunks_acl_dates "
+            "ON chunks(tenant_id, department, effective_from, expires_at, vec_slot)"
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_chunks_vec_slot ON chunks(vec_slot)")
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS chunk_acls (
+                chunk_rowid INTEGER NOT NULL,
+                role TEXT NOT NULL,
+                PRIMARY KEY (chunk_rowid, role),
+                FOREIGN KEY(chunk_rowid) REFERENCES chunks(id) ON DELETE CASCADE
+            ) WITHOUT ROWID
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_chunk_acls_role_rowid ON chunk_acls(role, chunk_rowid)")
+
+        conn.execute(
+            """
+            CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+                text,
+                content='chunks',
+                content_rowid='id',
+                tokenize="unicode61 remove_diacritics 2 tokenchars '-_'"
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS chunks_ai AFTER INSERT ON chunks BEGIN
+                INSERT INTO chunks_fts(rowid, text) VALUES (new.id, new.text);
+            END
+            """
+        )
+        conn.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks BEGIN
+                INSERT INTO chunks_fts(chunks_fts, rowid, text) VALUES ('delete', old.id, old.text);
+            END
+            """
+        )
+        conn.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS chunks_au AFTER UPDATE ON chunks BEGIN
+                INSERT INTO chunks_fts(chunks_fts, rowid, text) VALUES ('delete', old.id, old.text);
+                INSERT INTO chunks_fts(rowid, text) VALUES (new.id, new.text);
+            END
+            """
+        )
+
+    def _migrate_legacy_v1(self, conn: sqlite3.Connection) -> None:
+        """Migrate a Phase-1 chunks table (without integer id / ACL / FTS5) into the v2 schema."""
+        with closing(
+            conn.execute(
+                "SELECT chunk_id, doc_id, filename, section, page, chunk_index, text, embedding "
+                "FROM chunks ORDER BY doc_id, chunk_index"
+            )
+        ) as cur:
+            legacy_rows = cur.fetchall()
+
+        slots: List[Optional[int]] = [None] * len(legacy_rows)
+        if legacy_rows and self._legacy_embedding_migrator is not None:
+            embs = [np.frombuffer(r[7], dtype=np.float32) for r in legacy_rows if r[7]]
+            if len(embs) == len(legacy_rows):
+                matrix = np.vstack(embs)
+                slots = [int(s) for s in self._legacy_embedding_migrator(matrix)]
+
+        with conn:
+            conn.execute("DROP TRIGGER IF EXISTS chunks_ai")
+            conn.execute("DROP TRIGGER IF EXISTS chunks_ad")
+            conn.execute("DROP TRIGGER IF EXISTS chunks_au")
+            conn.execute("DROP TABLE IF EXISTS chunks_fts")
+            conn.execute("DROP TABLE IF EXISTS chunk_acls")
+            conn.execute("ALTER TABLE chunks RENAME TO chunks_legacy_v1")
+            self._create_v2_schema(conn)
+
+            for idx, (cid, doc_id, fname, sec, page, cidx, text, _blob) in enumerate(legacy_rows):
+                cur = conn.execute(
+                    """
+                    INSERT INTO chunks (
+                        chunk_id, doc_id, source_path, filename, section, page,
+                        chunk_index, text, tenant_id, department, effective_from, expires_at, vec_slot
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'default', 'general', NULL, NULL, ?)
+                    """,
+                    (cid, doc_id, fname, fname, sec or "", page, cidx, text, slots[idx]),
+                )
+                conn.execute("INSERT OR IGNORE INTO chunk_acls (chunk_rowid, role) VALUES (?, 'public')", (cur.lastrowid,))
+
+            conn.execute("DROP TABLE chunks_legacy_v1")
+
+    def init_schema(self) -> None:
+        with self._lock:
+            conn = self._get_conn()
+            with closing(conn.execute("PRAGMA table_info(chunks)")) as cur:
+                cols = {row[1] for row in cur.fetchall()}
+
+            required_v2_cols = {
+                "id",
+                "chunk_id",
+                "doc_id",
+                "source_path",
+                "filename",
+                "section",
+                "page",
+                "chunk_index",
+                "text",
+                "tenant_id",
+                "department",
+                "effective_from",
+                "expires_at",
+                "vec_slot",
+            }
+
+            if cols and not required_v2_cols.issubset(cols):
+                if "embedding" in cols and "id" not in cols:
+                    self._migrate_legacy_v1(conn)
+                    return
+                with conn:
+                    if "source_path" not in cols:
+                        conn.execute("ALTER TABLE chunks ADD COLUMN source_path TEXT NOT NULL DEFAULT ''")
+                    if "filename" not in cols:
+                        conn.execute("ALTER TABLE chunks ADD COLUMN filename TEXT NOT NULL DEFAULT ''")
+                    if "section" not in cols:
+                        conn.execute("ALTER TABLE chunks ADD COLUMN section TEXT NOT NULL DEFAULT ''")
+                    if "tenant_id" not in cols:
+                        conn.execute("ALTER TABLE chunks ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'")
+                    if "department" not in cols:
+                        conn.execute("ALTER TABLE chunks ADD COLUMN department TEXT NOT NULL DEFAULT 'general'")
+                    if "effective_from" not in cols:
+                        conn.execute("ALTER TABLE chunks ADD COLUMN effective_from TEXT")
+                    if "expires_at" not in cols:
+                        conn.execute("ALTER TABLE chunks ADD COLUMN expires_at TEXT")
+                    if "vec_slot" not in cols:
+                        conn.execute("ALTER TABLE chunks ADD COLUMN vec_slot INTEGER")
+
+            with closing(
+                conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='chunks_fts'")
+            ) as cur:
+                fts_existed = cur.fetchone() is not None
+
+            with conn:
+                self._create_v2_schema(conn)
+                if cols and not fts_existed:
+                    conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES ('rebuild')")
+
+    def delete_by_doc_ids(self, doc_ids: Sequence[str]) -> int:
+        if not doc_ids:
+            return 0
+        unique_ids = sorted({str(d) for d in doc_ids})
+        with self._lock:
+            conn = self._get_conn()
+            with conn:
+                cur = conn.executemany("DELETE FROM chunks WHERE doc_id = ?", [(d,) for d in unique_ids])
+                self._mutation_seq += 1
+                self._slot_cache.clear()
+                return int(cur.rowcount if cur.rowcount != -1 else 0)
+
+    def upsert_chunks(self, chunks: Sequence[Chunk], vec_slots: Sequence[int]) -> int:
+        """Idempotently replace all chunks for doc_ids present in `chunks` and sync ACL + FTS5 tables."""
+        if not chunks:
+            return 0
+        if len(chunks) != len(vec_slots):
+            raise ValueError(f"chunks length ({len(chunks)}) must match vec_slots length ({len(vec_slots)}).")
+
+        doc_ids = sorted({c.doc_id for c in chunks})
+        with self._lock:
+            conn = self._get_conn()
+            with conn:
+                conn.executemany("DELETE FROM chunks WHERE doc_id = ?", [(d,) for d in doc_ids])
+                cur = conn.cursor()
+                acl_rows: List[Tuple[int, str]] = []
+                for chunk, slot in zip(chunks, vec_slots):
+                    source_path = getattr(chunk, "source_path", "") or chunk.filename
+                    tenant_id = (getattr(chunk, "tenant_id", "default") or "default").strip()
+                    department = (getattr(chunk, "department", "general") or "general").strip().lower()
+                    effective_from = getattr(chunk, "effective_from", None)
+                    expires_at = getattr(chunk, "expires_at", None)
+                    raw_roles = getattr(chunk, "acl_roles", ("public",))
+                    roles = sorted({str(r).strip().lower() for r in raw_roles if str(r).strip()})
+
+                    cur.execute(
+                        """
+                        INSERT INTO chunks (
+                            chunk_id, doc_id, source_path, filename, section, page,
+                            chunk_index, text, tenant_id, department, effective_from, expires_at, vec_slot
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            chunk.chunk_id,
+                            chunk.doc_id,
+                            source_path,
+                            chunk.filename,
+                            chunk.section,
+                            chunk.page,
+                            chunk.chunk_index,
+                            chunk.text,
+                            tenant_id,
+                            department,
+                            effective_from,
+                            expires_at,
+                            int(slot),
+                        ),
+                    )
+                    rowid = int(cur.lastrowid)
+                    for role in roles:
+                        acl_rows.append((rowid, role))
+
+                if acl_rows:
+                    cur.executemany(
+                        "INSERT OR IGNORE INTO chunk_acls (chunk_rowid, role) VALUES (?, ?)",
+                        acl_rows,
+                    )
+                cur.close()
+            self._mutation_seq += 1
+            self._slot_cache.clear()
+            return len(chunks)
+
+    def optimize(self) -> None:
+        """Compact FTS5 inverted-index b-tree segments after bulk ingestion."""
+        with self._lock:
+            conn = self._get_conn()
+            with conn:
+                conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES ('optimize')")
+
+    def _run_fts_query(
+        self,
+        match_expr: str,
+        acl_where: str,
+        acl_params: List[Any],
+        top_k: int,
+    ) -> List[Tuple[Any, ...]]:
+        sql = f"""
+            WITH ranked AS (
+                SELECT c.id, -chunks_fts.rank AS score
+                FROM chunks_fts
+                JOIN chunks c ON c.id = chunks_fts.rowid
+                WHERE chunks_fts MATCH ?
+                  AND {acl_where}
+                ORDER BY chunks_fts.rank ASC
+                LIMIT ?
+            )
+            SELECT c.id, c.chunk_id, c.doc_id, c.source_path, c.filename, c.section,
+                   c.page, c.chunk_index, c.text, c.tenant_id, c.department,
+                   c.effective_from, c.expires_at, ranked.score
+            FROM ranked
+            JOIN chunks c ON c.id = ranked.id
+            ORDER BY ranked.score DESC
+        """
+        params: List[Any] = [match_expr, *acl_params, int(top_k)]
+        conn = self._get_conn()
+        with closing(conn.execute(sql, params)) as cur:
+            return cur.fetchall()
+
+    def search_fts(self, query: str, access: AccessContext, top_k: int = 10) -> List[Dict[str, Any]]:
+        """Execute ACL- and date-prefiltered FTS5 BM25 search inside SQLite."""
+        if top_k <= 0 or not access.roles:
+            return []
+        primary_tokens = list(dict.fromkeys(_TOKEN_RE.findall(fold_diacritics(query).lower())))
+        if not primary_tokens:
+            return []
+
+        acl_where, acl_params = _build_acl_where(access, alias="c")
+        rows: List[Tuple[Any, ...]] = []
+        with self._lock:
+            # Fast conjunctive pass when multiple query terms co-occur cleanly.
+            if len(primary_tokens) >= 2:
+                and_expr = " ".join('"' + tok.replace('"', '""') + '"' for tok in primary_tokens)
+                rows = self._run_fts_query(and_expr, acl_where, acl_params, top_k)
+
+            if len(rows) < top_k:
+                or_expr = " OR ".join('"' + tok.replace('"', '""') + '"' for tok in primary_tokens)
+                rows = self._run_fts_query(or_expr, acl_where, acl_params, top_k)
+                if not rows:
+                    expanded_expr = build_fts5_match_query(query, include_subtokens=True, operator="OR")
+                    if expanded_expr and expanded_expr != or_expr:
+                        rows = self._run_fts_query(expanded_expr, acl_where, acl_params, top_k)
+
+        results: List[Dict[str, Any]] = []
+        for row in rows:
+            item = _row_to_chunk_dict(row)
+            item["score"] = round(float(row[13]), 6)
+            item["retrieval_method"] = "bm25"
+            results.append(item)
+        return results
+
+    def eligible_vector_slots(self, access: AccessContext) -> Tuple[np.ndarray, np.ndarray]:
+        """Return (allowed_ids, allowed_slots) as int64 arrays matching AccessContext and date validity."""
+        if not access.roles:
+            empty = np.empty(0, dtype=np.int64)
+            return empty, empty
+
+        as_of = access.effective_date()
+        acl_where, acl_params = _build_acl_where(access, alias="c")
+        sql = f"""
+            SELECT c.id, c.vec_slot
+            FROM chunks c
+            WHERE c.vec_slot IS NOT NULL
+              AND {acl_where}
+        """
+        with self._lock:
+            conn = self._get_conn()
+            with closing(conn.execute("PRAGMA data_version")) as cur:
+                data_version = int(cur.fetchone()[0])
+
+            cache_key = (
+                access.tenant_id,
+                access.roles,
+                access.departments,
+                as_of,
+                self._mutation_seq,
+                data_version,
+            )
+            cached = self._slot_cache.get(cache_key)
+            if cached is not None:
+                self._slot_cache.move_to_end(cache_key)
+                return cached
+
+            with closing(conn.execute(sql, acl_params)) as cur:
+                rows = cur.fetchall()
+
+            if not rows:
+                empty = np.empty(0, dtype=np.int64)
+                result = (empty, empty)
+            else:
+                arr = np.asarray(rows, dtype=np.int64)
+                result = (arr[:, 0], arr[:, 1])
+
+            self._slot_cache[cache_key] = result
+            if len(self._slot_cache) > _SLOT_CACHE_MAX_ENTRIES:
+                self._slot_cache.popitem(last=False)
+            return result
+
+    def fetch_chunks_by_ids(self, ids: Sequence[int]) -> Dict[int, Dict[str, Any]]:
+        """Fetch full chunk records strictly for the given SQLite rowids."""
+        unique_ids = list(dict.fromkeys(int(i) for i in ids))
+        if not unique_ids:
+            return {}
+
+        placeholders = ",".join("?" for _ in unique_ids)
+        sql = f"""
+            SELECT id, chunk_id, doc_id, source_path, filename, section,
+                   page, chunk_index, text, tenant_id, department,
+                   effective_from, expires_at
+            FROM chunks
+            WHERE id IN ({placeholders})
+        """
+        with self._lock:
+            conn = self._get_conn()
+            with closing(conn.execute(sql, unique_ids)) as cur:
+                rows = cur.fetchall()
+
+        return {int(row[0]): _row_to_chunk_dict(row) for row in rows}
+
+    def count(self, access: Optional[AccessContext] = None) -> int:
+        with self._lock:
+            conn = self._get_conn()
+            if access is None:
+                with closing(conn.execute("SELECT COUNT(*) FROM chunks")) as cur:
+                    return int(cur.fetchone()[0])
+            if not access.roles:
+                return 0
+            acl_where, acl_params = _build_acl_where(access, alias="c")
+            with closing(conn.execute(f"SELECT COUNT(*) FROM chunks c WHERE {acl_where}", acl_params)) as cur:
+                return int(cur.fetchone()[0])
+
+    def list_documents(self, access: Optional[AccessContext] = None) -> List[Dict[str, Any]]:
+        with self._lock:
+            conn = self._get_conn()
+            if access is None:
+                sql = (
+                    "SELECT doc_id, filename, COUNT(*) FROM chunks "
+                    "GROUP BY doc_id, filename ORDER BY filename"
+                )
+                params: List[Any] = []
+            else:
+                if not access.roles:
+                    return []
+                acl_where, params = _build_acl_where(access, alias="c")
+                sql = (
+                    f"SELECT c.doc_id, c.filename, COUNT(*) FROM chunks c "
+                    f"WHERE {acl_where} "
+                    f"GROUP BY c.doc_id, c.filename ORDER BY c.filename"
+                )
+            with closing(conn.execute(sql, params)) as cur:
+                rows = cur.fetchall()
+        return [{"doc_id": r[0], "filename": r[1], "chunks": int(r[2])} for r in rows]
+
+    def close(self) -> None:
+        with self._lock:
+            self._slot_cache.clear()
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                finally:
+                    self._conn = None
+
+    def __enter__(self) -> "SQLiteDocumentStore":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass

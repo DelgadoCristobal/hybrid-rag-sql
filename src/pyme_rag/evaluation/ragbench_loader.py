@@ -255,35 +255,35 @@ def run_within_doc_retrieval_benchmark(
             if not chunks:
                 continue
             total_chunks += len(chunks)
-            idx = HybridDocIndex(db_path=tmp_root / f"{doc_id}.db", encoder=encoder)
-            idx.index_chunks(chunks)
+            with HybridDocIndex(db_path=tmp_root / f"{doc_id}.db", encoder=encoder) as idx:
+                idx.index_chunks(chunks)
 
-            strategies: Dict[str, Callable[[str], List[Dict[str, Any]]]] = {
-                "dense": lambda q, _i=idx: _i.search_dense(q, top_k=5),
-                "bm25": lambda q, _i=idx: _i.search_bm25(q, top_k=5),
-                "hybrid_rrf": lambda q, _i=idx: _i.search_hybrid(q, dense_top_k=15, bm25_top_k=15, top_k=5),
-                "hybrid_reranked": lambda q, _i=idx: reranker.rerank(
-                    q,
-                    _i.search_hybrid(q, dense_top_k=15, bm25_top_k=15, top_k=20),
-                    top_k=5,
-                    strict_floor=False,
-                ),
-            }
+                strategies: Dict[str, Callable[[str], List[Dict[str, Any]]]] = {
+                    "dense": lambda q, _i=idx: _i.search_dense(q, top_k=5),
+                    "bm25": lambda q, _i=idx: _i.search_bm25(q, top_k=5),
+                    "hybrid_rrf": lambda q, _i=idx: _i.search_hybrid(q, dense_top_k=15, bm25_top_k=15, top_k=5),
+                    "hybrid_reranked": lambda q, _i=idx: reranker.rerank(
+                        q,
+                        _i.search_hybrid(q, dense_top_k=15, bm25_top_k=15, top_k=20),
+                        top_k=5,
+                        strict_floor=False,
+                    ),
+                }
 
-            if not warmed_up and bundle["queries"]:
-                q0 = bundle["queries"][0]["question"]
-                for fn in strategies.values():
-                    fn(q0)
-                warmed_up = True
+                if not warmed_up and bundle["queries"]:
+                    q0 = bundle["queries"][0]["question"]
+                    for fn in strategies.values():
+                        fn(q0)
+                    warmed_up = True
 
-            for item in bundle["queries"]:
-                q = item["question"]
-                gold = item["gold_keys"]
-                for name in strategy_names:
-                    t0 = time.perf_counter()
-                    hits = strategies[name](q)
-                    lats_by_strat[name].append((time.perf_counter() - t0) * 1000.0)
-                    ranks_by_strat[name].append(any_gold_chunk_rank(gold, hits, chunk_keys))
+                for item in bundle["queries"]:
+                    q = item["question"]
+                    gold = item["gold_keys"]
+                    for name in strategy_names:
+                        t0 = time.perf_counter()
+                        hits = strategies[name](q)
+                        lats_by_strat[name].append((time.perf_counter() - t0) * 1000.0)
+                        ranks_by_strat[name].append(any_gold_chunk_rank(gold, hits, chunk_keys))
 
     per_strategy: Dict[str, Dict[str, Any]] = {}
     raw_rr: Dict[str, List[float]] = {}

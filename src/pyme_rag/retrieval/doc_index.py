@@ -1,41 +1,20 @@
-"""SQLite-backed hybrid document index: Dense cosine + pure-Python Okapi BM25 + RRF."""
-from collections import Counter
-from contextlib import closing
-import math
+"""Disk-backed hybrid document index: Memmap float16 Dense + SQLite FTS5 BM25 + RRF."""
 from pathlib import Path
-import re
-import sqlite3
 import threading
 from typing import Any, Dict, List, Optional, Sequence
-import unicodedata
 
 import numpy as np
 
+from pyme_rag.access import AccessContext
 from pyme_rag.config import settings
 from pyme_rag.ingestion.doc_loader import Chunk
+from pyme_rag.retrieval.ports import DocumentStore, VectorStore
+from pyme_rag.retrieval.sqlite_store import SQLiteDocumentStore, fold_diacritics, tokenize_for_bm25
+from pyme_rag.retrieval.vector_store import MemmapVectorStore, normalize_rows_f32
 
-_TOKEN_RE = re.compile(r"[a-z0-9]+(?:[-_][a-z0-9]+)*", re.IGNORECASE)
 _ENCODER_CACHE: Dict[str, Any] = {}
 _ENCODER_CACHE_LOCK = threading.Lock()
-
-
-def _fold_diacritics(text: str) -> str:
-    """Fold Unicode diacritics via NFKD normalization, stripping combining marks (Mn)."""
-    normalized = unicodedata.normalize("NFKD", text or "")
-    return "".join(ch for ch in normalized if unicodedata.category(ch) != "Mn")
-
-
-def tokenize_for_bm25(text: str) -> List[str]:
-    """Tokenize text folding diacritics and preserving codes like 'cm-100' while emitting split sub-tokens."""
-    folded = _fold_diacritics(text).lower()
-    tokens: List[str] = []
-    for raw in _TOKEN_RE.findall(folded):
-        tokens.append(raw)
-        if "-" in raw or "_" in raw:
-            parts = [p for p in re.split(r"[-_]", raw) if p]
-            if len(parts) > 1:
-                tokens.extend(parts)
-    return tokens
+_fold_diacritics = fold_diacritics
 
 
 def _default_encoder(model_name: str):
@@ -48,9 +27,7 @@ def _default_encoder(model_name: str):
 
 
 def _normalize_rows(matrix: np.ndarray) -> np.ndarray:
-    norms = np.linalg.norm(matrix, axis=1, keepdims=True)
-    norms[norms == 0.0] = 1.0
-    return matrix / norms
+    return normalize_rows_f32(matrix)
 
 
 def reciprocal_rank_fusion(
@@ -79,27 +56,44 @@ def reciprocal_rank_fusion(
 
 
 class HybridDocIndex:
-    """Single-file SQLite document index combining Dense embeddings and Okapi BM25."""
+    """Disk-backed hybrid document index combining Memmap float16 Dense search and SQLite FTS5 BM25."""
 
     def __init__(
         self,
         db_path: Optional[Path] = None,
         embedding_model: Optional[str] = None,
         encoder: Any = None,
+        *,
+        document_store: Optional[DocumentStore] = None,
+        vector_store: Optional[VectorStore] = None,
     ):
         self.db_path = Path(db_path) if db_path else settings.docs_db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.embedding_model = embedding_model or settings.embedding_model
         self._encoder = encoder
         self._lock = threading.RLock()
-        self._init_schema()
-        self._cache_dirty = True
-        self._records: List[Dict[str, Any]] = []
-        self._matrix: Optional[np.ndarray] = None
-        self._tf: List[Counter] = []
-        self._doc_lens: List[int] = []
-        self._avg_len: float = 0.0
-        self._df: Dict[str, int] = {}
+        self._owns_vector_store = vector_store is None
+        self._owns_document_store = document_store is None
+
+        self._vector_store: VectorStore = (
+            vector_store if vector_store is not None else MemmapVectorStore(self.db_path)
+        )
+        self._doc_store: DocumentStore = (
+            document_store
+            if document_store is not None
+            else SQLiteDocumentStore(
+                self.db_path,
+                legacy_embedding_migrator=self._vector_store.append_vectors,
+            )
+        )
+
+    @property
+    def document_store(self) -> DocumentStore:
+        return self._doc_store
+
+    @property
+    def vector_store(self) -> VectorStore:
+        return self._vector_store
 
     def _get_encoder(self):
         if self._encoder is None:
@@ -113,25 +107,12 @@ class HybridDocIndex:
             arr = arr.reshape(1, -1)
         return _normalize_rows(arr)
 
-    def _init_schema(self) -> None:
-        with closing(sqlite3.connect(self.db_path, timeout=30.0)) as conn, conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS chunks (
-                    chunk_id TEXT PRIMARY KEY,
-                    doc_id TEXT NOT NULL,
-                    filename TEXT NOT NULL,
-                    section TEXT NOT NULL,
-                    page INTEGER,
-                    chunk_index INTEGER NOT NULL,
-                    text TEXT NOT NULL,
-                    embedding BLOB NOT NULL
-                )
-                """
-            )
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_chunks_doc_id ON chunks(doc_id)")
-
-    def index_chunks(self, chunks: List[Chunk]) -> int:
+    def index_chunks(
+        self,
+        chunks: List[Chunk],
+        *,
+        embeddings: Optional[np.ndarray] = None,
+    ) -> int:
         """Idempotently replace chunks for every doc_id present in `chunks`."""
         if not chunks:
             return 0
@@ -146,144 +127,83 @@ class HybridDocIndex:
             sample = ", ".join(sorted(set(duplicate_ids))[:5])
             raise ValueError(f"Duplicate chunk_id(s) detected in batch: {sample}")
 
-        with self._lock:
-            doc_ids = sorted({c.doc_id for c in chunks})
-            embeddings = self._encode([c.text for c in chunks])
-            rows = [
-                (
-                    c.chunk_id,
-                    c.doc_id,
-                    c.filename,
-                    c.section,
-                    c.page,
-                    c.chunk_index,
-                    c.text,
-                    embeddings[i].tobytes(),
+        if embeddings is not None:
+            embs = _normalize_rows(np.asarray(embeddings, dtype=np.float32))
+            if embs.shape[0] != len(chunks):
+                raise ValueError(
+                    f"Precomputed embeddings count ({embs.shape[0]}) does not match chunks count ({len(chunks)})."
                 )
-                for i, c in enumerate(chunks)
-            ]
-            with closing(sqlite3.connect(self.db_path, timeout=30.0)) as conn, conn:
-                conn.executemany("DELETE FROM chunks WHERE doc_id = ?", [(d,) for d in doc_ids])
-                conn.executemany(
-                    """
-                    INSERT INTO chunks (chunk_id, doc_id, filename, section, page, chunk_index, text, embedding)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    rows,
-                )
-            self._cache_dirty = True
-            return len(rows)
+        else:
+            embs = self._encode([c.text for c in chunks])
 
-    def count(self) -> int:
         with self._lock:
-            with closing(sqlite3.connect(self.db_path, timeout=30.0)) as conn:
-                with closing(conn.execute("SELECT COUNT(*) FROM chunks")) as cur:
-                    return int(cur.fetchone()[0])
+            slots = self._vector_store.append_vectors(embs)
+            return self._doc_store.upsert_chunks(chunks, slots)
 
-    def list_documents(self) -> List[Dict[str, Any]]:
+    def count(self, access: Optional[AccessContext] = None) -> int:
         with self._lock:
-            with closing(sqlite3.connect(self.db_path, timeout=30.0)) as conn:
-                with closing(
-                    conn.execute(
-                        "SELECT doc_id, filename, COUNT(*) FROM chunks GROUP BY doc_id, filename ORDER BY filename"
-                    )
-                ) as cur:
-                    rows = cur.fetchall()
-        return [{"doc_id": r[0], "filename": r[1], "chunks": r[2]} for r in rows]
+            return self._doc_store.count(access=access)
 
-    def _ensure_loaded(self) -> None:
+    def list_documents(self, access: Optional[AccessContext] = None) -> List[Dict[str, Any]]:
         with self._lock:
-            if not self._cache_dirty:
-                return
-            with closing(sqlite3.connect(self.db_path, timeout=30.0)) as conn:
-                with closing(
-                    conn.execute(
-                        "SELECT chunk_id, doc_id, filename, section, page, chunk_index, text, embedding "
-                        "FROM chunks ORDER BY doc_id, chunk_index"
-                    )
-                ) as cur:
-                    rows = cur.fetchall()
+            return self._doc_store.list_documents(access=access)
 
-            records: List[Dict[str, Any]] = []
-            embs: List[np.ndarray] = []
-            tf_list: List[Counter] = []
-            doc_lens: List[int] = []
-            df: Dict[str, int] = {}
+    def search_dense(
+        self,
+        query: str,
+        top_k: int = 10,
+        *,
+        access: Optional[AccessContext] = None,
+        query_vector: Optional[np.ndarray] = None,
+    ) -> List[Dict[str, Any]]:
+        if top_k <= 0:
+            return []
+        if query_vector is None and (not query or not query.strip()):
+            return []
+        ctx = access if access is not None else AccessContext.default()
+        if not ctx.roles:
+            return []
 
-            for cid, doc_id, fname, sec, page, cidx, text, blob in rows:
-                records.append(
-                    {
-                        "chunk_id": cid,
-                        "doc_id": doc_id,
-                        "filename": fname,
-                        "section": sec,
-                        "page": page,
-                        "chunk_index": cidx,
-                        "text": text,
-                    }
-                )
-                embs.append(np.frombuffer(blob, dtype=np.float32))
-                toks = tokenize_for_bm25(text)
-                counts = Counter(toks)
-                tf_list.append(counts)
-                doc_lens.append(len(toks))
-                for term in counts:
-                    df[term] = df.get(term, 0) + 1
+        q_vec = (
+            np.asarray(query_vector, dtype=np.float32).reshape(-1)
+            if query_vector is not None
+            else self._encode([query])[0]
+        )
 
-            self._records = records
-            self._matrix = _normalize_rows(np.vstack(embs)) if embs else None
-            self._tf = tf_list
-            self._doc_lens = doc_lens
-            self._avg_len = (sum(doc_lens) / len(doc_lens)) if doc_lens else 0.0
-            self._df = df
-            self._cache_dirty = False
+        with self._lock:
+            allowed_ids, allowed_slots = self._doc_store.eligible_vector_slots(ctx)
+            if len(allowed_slots) == 0:
+                return []
+            winners = self._vector_store.search(q_vec, allowed_slots, allowed_ids, top_k=top_k)
+            if not winners:
+                return []
+            records = self._doc_store.fetch_chunks_by_ids([row_id for row_id, _ in winners])
 
-    def search_dense(self, query: str, top_k: int = 10) -> List[Dict[str, Any]]:
+        results: List[Dict[str, Any]] = []
+        for row_id, score in winners:
+            rec = records.get(row_id)
+            if rec is None:
+                continue
+            results.append({**rec, "score": round(float(score), 6), "retrieval_method": "dense"})
+        return results
+
+    def search_bm25(
+        self,
+        query: str,
+        top_k: int = 10,
+        k1: float = 1.5,
+        b: float = 0.75,
+        *,
+        access: Optional[AccessContext] = None,
+    ) -> List[Dict[str, Any]]:
+        del k1, b  # Retained for API compatibility; SQLite FTS5 computes BM25 natively.
         if not query or not query.strip() or top_k <= 0:
             return []
-        with self._lock:
-            self._ensure_loaded()
-            if self._matrix is None or not self._records:
-                return []
-            q_vec = self._encode([query])[0]
-            sims = self._matrix @ q_vec
-            k = min(top_k, len(self._records))
-            top_idx = np.argsort(-sims)[:k]
-            return [
-                {**self._records[int(i)], "score": round(float(sims[int(i)]), 6), "retrieval_method": "dense"}
-                for i in top_idx
-            ]
-
-    def search_bm25(self, query: str, top_k: int = 10, k1: float = 1.5, b: float = 0.75) -> List[Dict[str, Any]]:
-        if not query or not query.strip() or top_k <= 0:
+        ctx = access if access is not None else AccessContext.default()
+        if not ctx.roles:
             return []
         with self._lock:
-            self._ensure_loaded()
-            n_docs = len(self._records)
-            if n_docs == 0 or self._avg_len <= 0:
-                return []
-            q_terms = tokenize_for_bm25(query)
-            if not q_terms:
-                return []
-
-            scores = [0.0] * n_docs
-            for term in q_terms:
-                df_t = self._df.get(term, 0)
-                if df_t == 0:
-                    continue
-                idf = math.log(1.0 + (n_docs - df_t + 0.5) / (df_t + 0.5))
-                for i, counts in enumerate(self._tf):
-                    freq = counts.get(term, 0)
-                    if freq == 0:
-                        continue
-                    denom = freq + k1 * (1.0 - b + b * self._doc_lens[i] / self._avg_len)
-                    scores[i] += idf * (freq * (k1 + 1.0)) / denom
-
-            ranked = sorted(((i, s) for i, s in enumerate(scores) if s > 0.0), key=lambda x: x[1], reverse=True)
-            return [
-                {**self._records[i], "score": round(s, 6), "retrieval_method": "bm25"}
-                for i, s in ranked[:top_k]
-            ]
+            return self._doc_store.search_fts(query, access=ctx, top_k=top_k)
 
     def search_hybrid(
         self,
@@ -293,8 +213,46 @@ class HybridDocIndex:
         bm25_top_k: int = 10,
         rrf_k: int = 60,
         top_k: int = 10,
+        access: Optional[AccessContext] = None,
+        query_vector: Optional[np.ndarray] = None,
     ) -> List[Dict[str, Any]]:
+        ctx = access if access is not None else AccessContext.default()
+        if not ctx.roles or top_k <= 0:
+            return []
         with self._lock:
-            dense_hits = self.search_dense(query, top_k=dense_top_k)
-            bm25_hits = self.search_bm25(query, top_k=bm25_top_k)
+            dense_hits = self.search_dense(query, top_k=dense_top_k, access=ctx, query_vector=query_vector)
+            bm25_hits = self.search_bm25(query, top_k=bm25_top_k, access=ctx)
             return reciprocal_rank_fusion([dense_hits, bm25_hits], rrf_k=rrf_k, top_k=top_k)
+
+    def optimize(self) -> None:
+        """Compact underlying document store index structures (e.g., FTS5 segments) after bulk loads."""
+        with self._lock:
+            opt_fn = getattr(self._doc_store, "optimize", None)
+            if callable(opt_fn):
+                opt_fn()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._owns_vector_store:
+                self._vector_store.close()
+            if self._owns_document_store:
+                self._doc_store.close()
+
+    def __enter__(self) -> "HybridDocIndex":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+__all__ = [
+    "HybridDocIndex",
+    "reciprocal_rank_fusion",
+    "tokenize_for_bm25",
+]
