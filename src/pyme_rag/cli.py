@@ -3,6 +3,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from typing import Optional
 
 from rich.console import Console
 from rich.panel import Panel
@@ -31,15 +32,44 @@ _SUBSET_RE = re.compile(r"^[a-z0-9_-]+$")
 def ingest(
     docs_dir: Path = typer.Option(Path("demo_data/docs"), "--docs", help="Directory with PDF/DOCX/MD/TXT documents."),
     tables_dir: Path = typer.Option(Path("demo_data/tables"), "--tables", help="Directory with CSV/Excel tables."),
+    tenant: Optional[str] = typer.Option(None, "--tenant", help="Tenant ID override for ingested documents."),
+    department: Optional[str] = typer.Option(None, "--department", help="Department override for ingested documents."),
+    roles: Optional[str] = typer.Option(
+        None,
+        "--roles",
+        help="Comma-separated ACL roles override for ingested documents (e.g. 'hr,legal').",
+    ),
+    effective_from: Optional[str] = typer.Option(
+        None, "--effective-from", help="Document validity start date (ISO YYYY-MM-DD)."
+    ),
+    expires_at: Optional[str] = typer.Option(
+        None, "--expires-at", help="Document validity expiry date (ISO YYYY-MM-DD)."
+    ),
+    infer_department: bool = typer.Option(
+        False,
+        "--infer-department/--no-infer-department",
+        help="Infer document department and default role from top-level subdirectory names.",
+    ),
 ) -> None:
     """Ingest documents into the hybrid SQLite index and tables into read-only SQLite."""
-    chunks = load_documents_from_dir(docs_dir, max_chars=settings.chunk_max_chars)
-    doc_index = HybridDocIndex()
-    n_chunks = doc_index.index_chunks(chunks)
+    parsed_roles = [r.strip() for r in roles.split(",") if r.strip()] if roles is not None else None
+    chunks = load_documents_from_dir(
+        docs_dir,
+        max_chars=settings.chunk_max_chars,
+        tenant_id=tenant,
+        department=department,
+        acl_roles=parsed_roles,
+        effective_from=effective_from,
+        expires_at=expires_at,
+        infer_department_from_folders=infer_department,
+    )
+    with HybridDocIndex() as doc_index:
+        n_chunks = doc_index.index_chunks(chunks)
+        indexed_docs = doc_index.list_documents()
     table_counts = load_tables_from_dir(tables_dir, settings.tables_db_path)
 
     console.print(Panel.fit(f"[bold green]Indexed {n_chunks} document chunks and {len(table_counts)} SQL table(s).[/bold green]"))
-    for doc in doc_index.list_documents():
+    for doc in indexed_docs:
         console.print(f"  [cyan]DOC[/cyan]   {doc['filename']} ({doc['chunks']} chunks)")
     for tbl, nrows in table_counts.items():
         console.print(f"  [magenta]TABLE[/magenta] {tbl} ({nrows} rows)")

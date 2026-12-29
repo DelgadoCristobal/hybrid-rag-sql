@@ -1,14 +1,22 @@
-"""Load CSV and Excel spreadsheets into SQLite with sanitized identifiers and schema summaries."""
+"""Load CSV and Excel spreadsheets into SQLite with sanitized identifiers, cached schemas, and $0 schema linking."""
 from contextlib import closing
 from pathlib import Path
 import re
 import sqlite3
-from typing import Any, Dict, Iterable, List, Optional
+import threading
+from typing import Any, Collection, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 import unicodedata
 
 import pandas as pd
 
 SUPPORTED_TABLE_EXTS = {".csv", ".xlsx", ".xls"}
+_SAMPLE_SCAN_LIMIT = 25
+_MAX_SAMPLES_PER_COL = 3
+_MAX_SCHEMA_CACHE_ENTRIES = 32
+_SCHEMA_TOKEN_RE = re.compile(r"[a-z0-9]+", re.IGNORECASE)
+
+_SCHEMA_CACHE: Dict[Tuple[str, int, int, int, int], Dict[str, Dict[str, Any]]] = {}
+_SCHEMA_CACHE_LOCK = threading.Lock()
 
 _SQLITE_RESERVED_WORDS = frozenset(
     {
@@ -78,6 +86,39 @@ def _sanitize_sample_value(value: Any, max_chars: int = 40) -> str:
     return cleaned
 
 
+def _fold_schema_text(text: str) -> str:
+    normalized = unicodedata.normalize("NFKD", str(text or ""))
+    return "".join(ch for ch in normalized if unicodedata.category(ch) != "Mn").lower()
+
+
+def _tokenize_schema_text(text: str) -> set[str]:
+    return set(_SCHEMA_TOKEN_RE.findall(_fold_schema_text(text)))
+
+
+def _schema_cache_key(path: Path) -> Tuple[str, int, int, int, int]:
+    resolved = path.resolve()
+    st = resolved.stat()
+    wal_path = resolved.parent / f"{resolved.name}-wal"
+    if wal_path.exists():
+        wal_st = wal_path.stat()
+        wal_sig = (wal_st.st_mtime_ns, wal_st.st_size)
+    else:
+        wal_sig = (0, 0)
+    return (str(resolved), st.st_mtime_ns, st.st_size, wal_sig[0], wal_sig[1])
+
+
+def invalidate_schema_cache(db_path: Optional[Path] = None) -> None:
+    """Invalidate cached schema metadata for a specific database path or all databases."""
+    with _SCHEMA_CACHE_LOCK:
+        if db_path is None:
+            _SCHEMA_CACHE.clear()
+            return
+        resolved_str = str(Path(db_path).resolve())
+        stale = [k for k in _SCHEMA_CACHE if k[0] == resolved_str]
+        for k in stale:
+            _SCHEMA_CACHE.pop(k, None)
+
+
 def open_readonly_sqlite(db_path: Path) -> sqlite3.Connection:
     """Open an existing SQLite database in strict read-only URI mode with query_only=ON."""
     path = Path(db_path).resolve()
@@ -127,7 +168,7 @@ def load_table_file(
     *,
     display_name: Optional[str] = None,
 ) -> Dict[str, int]:
-    """Load one CSV or Excel file into SQLite, replacing existing table(s) with the same name."""
+    """Load one CSV or Excel file into SQLite (WAL mode), replacing existing table(s) with the same name."""
     path = Path(file_path)
     if not path.exists():
         raise FileNotFoundError(f"Table file not found: {path}")
@@ -160,12 +201,17 @@ def load_table_file(
         raise ValueError(f"Unsupported table extension '{suffix}' for {path.name}")
 
     counts: Dict[str, int] = {}
-    with closing(sqlite3.connect(db_path)) as conn, conn:
-        for table_name, df in sheets.items():
-            df = df.copy()
-            df.columns = sanitize_columns(df.columns)
-            df.to_sql(table_name, conn, if_exists="replace", index=False)
-            counts[table_name] = len(df)
+    with closing(sqlite3.connect(db_path, timeout=30.0)) as conn:
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        conn.execute("PRAGMA busy_timeout = 5000")
+        with conn:
+            for table_name, df in sheets.items():
+                df = df.copy()
+                df.columns = sanitize_columns(df.columns)
+                df.to_sql(table_name, conn, if_exists="replace", index=False)
+                counts[table_name] = len(df)
+    invalidate_schema_cache(db_path)
     return counts
 
 
@@ -195,33 +241,141 @@ def list_tables(db_path: Path) -> List[str]:
     return [r[0] for r in rows]
 
 
-def get_schema_summary(db_path: Path) -> str:
-    """Build a compact DDL + row count + sanitized sample values description for Text-to-SQL prompts."""
-    path = Path(db_path)
-    if not path.exists():
-        return "No tables indexed."
-    tables = list_tables(path)
-    if not tables:
-        return "No tables indexed."
-
-    parts: List[str] = []
+def _introspect_schema_metadata(path: Path) -> Dict[str, Dict[str, Any]]:
+    """Introspect all tables in `path` using a single bounded sample scan per table."""
+    meta: Dict[str, Dict[str, Any]] = {}
     with closing(open_readonly_sqlite(path)) as conn:
+        with closing(
+            conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            )
+        ) as cur:
+            tables = [r[0] for r in cur.fetchall()]
+
         for table in tables:
             quoted_table = _quote_ident(table)
             with closing(conn.execute(f"PRAGMA table_info({quoted_table})")) as cur:
                 col_info = cur.fetchall()
             with closing(conn.execute(f"SELECT COUNT(*) FROM {quoted_table}")) as cur:
-                n_rows = cur.fetchone()[0]
-            cols_desc = []
-            for _, cname, ctype, *_ in col_info:
-                quoted_col = _quote_ident(cname)
-                with closing(
-                    conn.execute(
-                        f"SELECT DISTINCT {quoted_col} FROM {quoted_table} WHERE {quoted_col} IS NOT NULL LIMIT 3"
-                    )
-                ) as cur:
-                    samples = [_sanitize_sample_value(r[0]) for r in cur.fetchall()]
-                sample_str = ", ".join(samples)
-                cols_desc.append(f"  - {cname} ({ctype or 'TEXT'}) e.g. [{sample_str}]")
-            parts.append(f"TABLE {table} ({n_rows} rows):\n" + "\n".join(cols_desc))
+                n_rows = int(cur.fetchone()[0])
+
+            columns: List[Tuple[str, str]] = [(str(cname), str(ctype or "TEXT")) for _, cname, ctype, *_ in col_info]
+            samples: Dict[str, List[str]] = {cname: [] for cname, _ in columns}
+            seen_per_col: Dict[str, set[str]] = {cname: set() for cname, _ in columns}
+
+            if columns and n_rows > 0:
+                with closing(conn.execute(f"SELECT * FROM {quoted_table} LIMIT {_SAMPLE_SCAN_LIMIT}")) as cur:
+                    sample_rows = cur.fetchall()
+                for row in sample_rows:
+                    for col_idx, (cname, _) in enumerate(columns):
+                        if len(samples[cname]) >= _MAX_SAMPLES_PER_COL or col_idx >= len(row):
+                            continue
+                        val = row[col_idx]
+                        if val is None:
+                            continue
+                        sanitized = _sanitize_sample_value(val)
+                        if sanitized not in seen_per_col[cname]:
+                            seen_per_col[cname].add(sanitized)
+                            samples[cname].append(sanitized)
+
+            meta[table] = {
+                "name": table,
+                "row_count": n_rows,
+                "columns": columns,
+                "samples": samples,
+            }
+    return meta
+
+
+def _get_cached_schema_metadata(path: Path) -> Dict[str, Dict[str, Any]]:
+    cache_key = _schema_cache_key(path)
+    with _SCHEMA_CACHE_LOCK:
+        cached = _SCHEMA_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
+    fresh = _introspect_schema_metadata(path)
+    with _SCHEMA_CACHE_LOCK:
+        # Remove older signatures for the same database path.
+        resolved_str = cache_key[0]
+        stale = [k for k in _SCHEMA_CACHE if k[0] == resolved_str and k != cache_key]
+        for k in stale:
+            _SCHEMA_CACHE.pop(k, None)
+        if len(_SCHEMA_CACHE) >= _MAX_SCHEMA_CACHE_ENTRIES:
+            oldest = next(iter(_SCHEMA_CACHE))
+            _SCHEMA_CACHE.pop(oldest, None)
+        _SCHEMA_CACHE[cache_key] = fresh
+    return fresh
+
+
+def select_relevant_tables(
+    question: str,
+    table_names_and_cols: Mapping[str, Sequence[str]],
+    max_tables: int = 8,
+) -> List[str]:
+    """$0 schema linking via NFKD-folded token overlap on table and column names."""
+    all_tables = list(table_names_and_cols.keys())
+    cap = max(1, int(max_tables))
+    if len(all_tables) <= cap:
+        return all_tables
+
+    q_folded = _fold_schema_text(question)
+    q_tokens = _tokenize_schema_text(question)
+    if not q_tokens:
+        return all_tables[:cap]
+
+    scored: List[Tuple[float, str]] = []
+    for tbl, cols in table_names_and_cols.items():
+        tbl_folded = _fold_schema_text(tbl)
+        tbl_tokens = _tokenize_schema_text(tbl)
+        col_tokens: set[str] = set()
+        for col in cols:
+            col_tokens.update(_tokenize_schema_text(col))
+
+        score = 0.0
+        if tbl_folded and tbl_folded in q_folded:
+            score += 4.0
+        score += 3.0 * len(q_tokens & tbl_tokens)
+        score += 1.0 * len(q_tokens & col_tokens)
+        scored.append((score, tbl))
+
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return [tbl for _, tbl in scored[:cap]]
+
+
+def get_schema_summary(
+    db_path: Path,
+    *,
+    allowed_tables: Optional[Collection[str]] = None,
+    question: Optional[str] = None,
+    max_tables: int = 8,
+) -> str:
+    """Build a compact DDL + row count + sanitized sample values description for Text-to-SQL prompts."""
+    path = Path(db_path)
+    if not path.exists():
+        return "No tables indexed."
+
+    meta = _get_cached_schema_metadata(path)
+    if not meta:
+        return "No tables indexed."
+
+    tables = list(meta.keys())
+    if allowed_tables is not None:
+        allowed_lower = {str(t).strip().lower() for t in allowed_tables}
+        tables = [t for t in tables if t.lower() in allowed_lower]
+        if not tables:
+            return "No tables indexed."
+
+    if question and len(tables) > max_tables:
+        table_cols = {t: [c[0] for c in meta[t]["columns"]] for t in tables}
+        tables = select_relevant_tables(question, table_cols, max_tables=max_tables)
+
+    parts: List[str] = []
+    for table in tables:
+        info = meta[table]
+        cols_desc = []
+        for cname, ctype in info["columns"]:
+            sample_str = ", ".join(info["samples"].get(cname, ()))
+            cols_desc.append(f"  - {cname} ({ctype or 'TEXT'}) e.g. [{sample_str}]")
+        parts.append(f"TABLE {table} ({info['row_count']} rows):\n" + "\n".join(cols_desc))
     return "\n\n".join(parts)

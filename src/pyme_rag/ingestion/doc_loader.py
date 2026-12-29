@@ -1,16 +1,22 @@
-"""Section- and page-aware document loader for Markdown, TXT, PDF, and DOCX."""
+"""Section- and page-aware document loader for Markdown, TXT, PDF, and DOCX with ACL metadata."""
 from dataclasses import dataclass
+import json
 from pathlib import Path
 import re
-from typing import List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+from pyme_rag.access import validate_iso_date
 
 SUPPORTED_DOC_EXTS = {".md", ".markdown", ".txt", ".pdf", ".docx"}
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+_FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
+_ACL_MANIFEST_FILENAME = "acl_manifest.json"
+_KNOWN_FRONTMATTER_KEYS = frozenset({"tenant_id", "department", "acl_roles", "effective_from", "expires_at"})
 
 
 @dataclass(frozen=True)
 class Chunk:
-    """Single indexed text chunk with source provenance."""
+    """Single indexed text chunk with source provenance and access-control metadata."""
 
     chunk_id: str
     doc_id: str
@@ -19,6 +25,146 @@ class Chunk:
     page: Optional[int]
     chunk_index: int
     text: str
+    source_path: str = ""
+    tenant_id: str = "default"
+    department: str = "general"
+    acl_roles: Tuple[str, ...] = ("public",)
+    effective_from: Optional[str] = None
+    expires_at: Optional[str] = None
+
+
+DocChunk = Chunk
+
+
+def _strip_quotes(value: str) -> str:
+    val = value.strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in {"'", '"'}:
+        return val[1:-1].strip()
+    return val
+
+
+def _normalize_roles(raw_roles: Any) -> Tuple[str, ...]:
+    if raw_roles is None:
+        return ("public",)
+    if isinstance(raw_roles, str):
+        parts = [p.strip().lower() for p in raw_roles.split(",") if p.strip()]
+        return tuple(dict.fromkeys(parts))
+    if isinstance(raw_roles, Iterable):
+        parts = [str(p).strip().lower() for p in raw_roles if str(p).strip()]
+        return tuple(dict.fromkeys(parts))
+    raise ValueError(f"Unsupported acl_roles format: {raw_roles!r}")
+
+
+def parse_markdown_frontmatter(text: str) -> Tuple[Dict[str, Any], str]:
+    """Parse lightweight YAML-subset frontmatter from Markdown and return (metadata, body)."""
+    if not text:
+        return {}, ""
+    match = _FRONTMATTER_RE.match(text)
+    if not match:
+        return {}, text
+
+    raw_block = match.group(1)
+    body = text[match.end() :]
+    meta: Dict[str, Any] = {}
+    current_list_key: Optional[str] = None
+
+    for raw_line in raw_block.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("-") and current_list_key is not None:
+            item = _strip_quotes(line[1:].strip())
+            if item:
+                meta.setdefault(current_list_key, []).append(item)
+            continue
+
+        current_list_key = None
+        if ":" not in line:
+            continue
+        key, raw_val = line.split(":", 1)
+        norm_key = key.strip().lower()
+        if norm_key not in _KNOWN_FRONTMATTER_KEYS:
+            continue
+        val = raw_val.strip()
+
+        if norm_key == "acl_roles":
+            if not val:
+                meta["acl_roles"] = []
+                current_list_key = "acl_roles"
+            elif val.startswith("[") and val.endswith("]"):
+                inner = val[1:-1].strip()
+                items = [_strip_quotes(p) for p in inner.split(",") if _strip_quotes(p)]
+                meta["acl_roles"] = items
+            else:
+                items = [_strip_quotes(p) for p in val.split(",") if _strip_quotes(p)]
+                meta["acl_roles"] = items
+        else:
+            cleaned = _strip_quotes(val)
+            if cleaned.lower() in {"null", "none", "~", ""}:
+                meta[norm_key] = None
+            else:
+                meta[norm_key] = cleaned
+
+    if "effective_from" in meta:
+        meta["effective_from"] = validate_iso_date(meta["effective_from"], field_name="effective_from")
+    if "expires_at" in meta:
+        meta["expires_at"] = validate_iso_date(meta["expires_at"], field_name="expires_at")
+    if "acl_roles" in meta:
+        meta["acl_roles"] = _normalize_roles(meta["acl_roles"])
+    if "tenant_id" in meta and meta["tenant_id"] is not None:
+        meta["tenant_id"] = str(meta["tenant_id"]).strip() or "default"
+    if "department" in meta and meta["department"] is not None:
+        meta["department"] = str(meta["department"]).strip().lower() or "general"
+
+    return meta, body
+
+
+def _load_acl_manifest(directory: Path) -> Dict[str, Dict[str, Any]]:
+    manifest_path = Path(directory) / _ACL_MANIFEST_FILENAME
+    if not manifest_path.exists() or manifest_path.is_symlink():
+        return {}
+    raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"{_ACL_MANIFEST_FILENAME} must contain a JSON object.")
+    parsed: Dict[str, Dict[str, Any]] = {}
+    for key, val in raw.items():
+        if not isinstance(val, dict):
+            raise ValueError(f"Manifest entry {key!r} must be a JSON object.")
+        norm_key = str(key).replace("\\", "/").strip()
+        entry: Dict[str, Any] = {}
+        if "tenant_id" in val and val["tenant_id"] is not None:
+            entry["tenant_id"] = str(val["tenant_id"]).strip() or "default"
+        if "department" in val and val["department"] is not None:
+            entry["department"] = str(val["department"]).strip().lower() or "general"
+        if "acl_roles" in val:
+            entry["acl_roles"] = _normalize_roles(val["acl_roles"])
+        if "effective_from" in val:
+            entry["effective_from"] = validate_iso_date(val["effective_from"], field_name="effective_from")
+        if "expires_at" in val:
+            entry["expires_at"] = validate_iso_date(val["expires_at"], field_name="expires_at")
+        parsed[norm_key] = entry
+    return parsed
+
+
+def _resolve_manifest_meta(rel_posix: str, manifest: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    if not manifest:
+        return {}
+    merged: Dict[str, Any] = {}
+    if "_default" in manifest:
+        merged.update(manifest["_default"])
+
+    # Match folder prefixes from shallowest to deepest (e.g. "hr/", "hr/payroll/").
+    folder_matches = [
+        (prefix, entry)
+        for prefix, entry in manifest.items()
+        if prefix.endswith("/") and rel_posix.startswith(prefix)
+    ]
+    for _prefix, entry in sorted(folder_matches, key=lambda kv: len(kv[0])):
+        merged.update(entry)
+
+    if rel_posix in manifest:
+        merged.update(manifest[rel_posix])
+    return merged
 
 
 def _pack_sentences(sentences: List[str], max_chars: int) -> List[str]:
@@ -52,11 +198,23 @@ def chunk_markdown_sections(
     max_chars: int = 500,
     page: Optional[int] = None,
     start_index: int = 0,
+    source_path: str = "",
+    tenant_id: str = "default",
+    department: str = "general",
+    acl_roles: Sequence[str] = ("public",),
+    effective_from: Optional[str] = None,
+    expires_at: Optional[str] = None,
 ) -> List[Chunk]:
     """Split text into section-aware chunks keeping markdown headings attached for context."""
     sections = re.split(r"(?m)(?=^#{1,4}\s+)", text or "")
     chunks: List[Chunk] = []
     idx = start_index
+    eff_source = source_path or filename
+    eff_tenant = str(tenant_id or "default").strip() or "default"
+    eff_dept = str(department or "general").strip().lower() or "general"
+    eff_roles = _normalize_roles(acl_roles)
+    eff_from = validate_iso_date(effective_from, field_name="effective_from")
+    eff_exp = validate_iso_date(expires_at, field_name="expires_at")
 
     for raw_sec in sections:
         sec = raw_sec.strip()
@@ -102,6 +260,12 @@ def chunk_markdown_sections(
                     page=page,
                     chunk_index=idx,
                     text=content,
+                    source_path=eff_source,
+                    tenant_id=eff_tenant,
+                    department=eff_dept,
+                    acl_roles=eff_roles,
+                    effective_from=eff_from,
+                    expires_at=eff_exp,
                 )
             )
             idx += 1
@@ -131,8 +295,14 @@ def load_document(
     *,
     doc_id: Optional[str] = None,
     display_name: Optional[str] = None,
+    tenant_id: Optional[str] = None,
+    department: Optional[str] = None,
+    acl_roles: Optional[Sequence[str]] = None,
+    effective_from: Optional[str] = None,
+    expires_at: Optional[str] = None,
+    default_metadata: Optional[Dict[str, Any]] = None,
 ) -> List[Chunk]:
-    """Parse a single .md, .txt, .pdf, or .docx file into provenance-tagged chunks."""
+    """Parse a single .md, .txt, .pdf, or .docx file into provenance- and ACL-tagged chunks."""
     file_path = Path(path)
     if not file_path.exists():
         raise FileNotFoundError(f"Document not found: {file_path}")
@@ -140,12 +310,51 @@ def load_document(
     suffix = file_path.suffix.lower()
     effective_filename = display_name if display_name is not None else file_path.name
     effective_doc_id = doc_id if doc_id is not None else effective_filename
+    source_path = effective_filename
+
+    meta: Dict[str, Any] = {
+        "tenant_id": "default",
+        "department": "general",
+        "acl_roles": ("public",),
+        "effective_from": None,
+        "expires_at": None,
+    }
+    if default_metadata:
+        meta.update(default_metadata)
+
+    # Apply explicit caller-supplied overrides when provided.
+    def _apply_explicit(target: Dict[str, Any]) -> None:
+        if tenant_id is not None:
+            target["tenant_id"] = str(tenant_id).strip() or "default"
+        if department is not None:
+            target["department"] = str(department).strip().lower() or "general"
+        if acl_roles is not None:
+            target["acl_roles"] = _normalize_roles(acl_roles)
+        if effective_from is not None:
+            target["effective_from"] = validate_iso_date(effective_from, field_name="effective_from")
+        if expires_at is not None:
+            target["expires_at"] = validate_iso_date(expires_at, field_name="expires_at")
 
     if suffix in {".md", ".markdown", ".txt"}:
         text = file_path.read_text(encoding="utf-8", errors="replace")
+        if suffix in {".md", ".markdown"}:
+            fm_meta, text = parse_markdown_frontmatter(text)
+            meta.update(fm_meta)
+        _apply_explicit(meta)
         return chunk_markdown_sections(
-            text, doc_id=effective_doc_id, filename=effective_filename, max_chars=max_chars
+            text,
+            doc_id=effective_doc_id,
+            filename=effective_filename,
+            max_chars=max_chars,
+            source_path=source_path,
+            tenant_id=meta["tenant_id"],
+            department=meta["department"],
+            acl_roles=meta["acl_roles"],
+            effective_from=meta["effective_from"],
+            expires_at=meta["expires_at"],
         )
+
+    _apply_explicit(meta)
 
     if suffix == ".pdf":
         import fitz
@@ -164,6 +373,12 @@ def load_document(
                         max_chars=max_chars,
                         page=page_num,
                         start_index=len(chunks),
+                        source_path=source_path,
+                        tenant_id=meta["tenant_id"],
+                        department=meta["department"],
+                        acl_roles=meta["acl_roles"],
+                        effective_from=meta["effective_from"],
+                        expires_at=meta["expires_at"],
                     )
                 )
         return chunks
@@ -191,17 +406,34 @@ def load_document(
             doc_id=effective_doc_id,
             filename=effective_filename,
             max_chars=max_chars,
+            source_path=source_path,
+            tenant_id=meta["tenant_id"],
+            department=meta["department"],
+            acl_roles=meta["acl_roles"],
+            effective_from=meta["effective_from"],
+            expires_at=meta["expires_at"],
         )
 
     raise ValueError(f"Unsupported document extension '{suffix}' for {file_path.name}")
 
 
-def load_documents_from_dir(directory: Path, max_chars: int = 500) -> List[Chunk]:
+def load_documents_from_dir(
+    directory: Path,
+    max_chars: int = 500,
+    *,
+    tenant_id: Optional[str] = None,
+    department: Optional[str] = None,
+    acl_roles: Optional[Sequence[str]] = None,
+    effective_from: Optional[str] = None,
+    expires_at: Optional[str] = None,
+    infer_department_from_folders: bool = False,
+) -> List[Chunk]:
     """Recursively load all supported documents in deterministic sorted order, skipping symlinks and junctions."""
     base = Path(directory)
     if not base.exists():
         return []
     resolved_base = base.resolve()
+    manifest = _load_acl_manifest(base)
     candidates = sorted(
         (
             path
@@ -215,6 +447,30 @@ def load_documents_from_dir(directory: Path, max_chars: int = 500) -> List[Chunk
     )
     all_chunks: List[Chunk] = []
     for path in candidates:
-        rel_id = path.relative_to(base).as_posix()
-        all_chunks.extend(load_document(path, max_chars=max_chars, doc_id=rel_id, display_name=rel_id))
+        rel_path = path.relative_to(base)
+        rel_id = rel_path.as_posix()
+
+        file_defaults: Dict[str, Any] = {}
+        if infer_department_from_folders and len(rel_path.parts) > 1:
+            inferred_dept = rel_path.parts[0].strip().lower()
+            if inferred_dept:
+                file_defaults["department"] = inferred_dept
+                file_defaults["acl_roles"] = (inferred_dept,)
+
+        file_defaults.update(_resolve_manifest_meta(rel_id, manifest))
+
+        all_chunks.extend(
+            load_document(
+                path,
+                max_chars=max_chars,
+                doc_id=rel_id,
+                display_name=rel_id,
+                tenant_id=tenant_id,
+                department=department,
+                acl_roles=acl_roles,
+                effective_from=effective_from,
+                expires_at=expires_at,
+                default_metadata=file_defaults,
+            )
+        )
     return all_chunks

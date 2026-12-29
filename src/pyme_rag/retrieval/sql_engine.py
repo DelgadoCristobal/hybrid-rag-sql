@@ -4,10 +4,11 @@ from pathlib import Path
 import re
 import sqlite3
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Collection, Dict, FrozenSet, List, Optional, Tuple
 
+from pyme_rag.access import AccessContext, TableAccessPolicy
 from pyme_rag.config import settings
-from pyme_rag.ingestion.table_loader import get_schema_summary, open_readonly_sqlite
+from pyme_rag.ingestion.table_loader import get_schema_summary, list_tables, open_readonly_sqlite
 from pyme_rag.llm import LLMClient
 
 _FENCE_RE = re.compile(r"^\s*```(?:sql)?\s*(.*?)\s*```\s*$", re.IGNORECASE | re.DOTALL)
@@ -288,25 +289,39 @@ def validate_readonly_sql(raw_sql: str) -> str:
     return cleaned_sql.strip()
 
 
-def _readonly_authorizer(
-    action: int,
-    arg1: Optional[str],
-    arg2: Optional[str],
-    db_name: Optional[str],
-    trigger_name: Optional[str],
-) -> int:
-    """SQLite authorizer restricting execution strictly to SELECT, safe table reads, and allowlisted functions."""
-    if action == sqlite3.SQLITE_SELECT:
-        return sqlite3.SQLITE_OK
-    if action == sqlite3.SQLITE_READ:
-        table = (arg1 or "").lower()
-        if table in _DENIED_SYSTEM_TABLES or table.startswith("pragma_") or table.startswith("sqlite_"):
-            return sqlite3.SQLITE_DENY
-        return sqlite3.SQLITE_OK
-    if action == sqlite3.SQLITE_FUNCTION:
-        func = (arg2 or "").lower()
-        return sqlite3.SQLITE_OK if func in _ALLOWED_SQL_FUNCTIONS else sqlite3.SQLITE_DENY
-    return sqlite3.SQLITE_DENY
+def _make_readonly_authorizer(
+    allowed_tables: Optional[FrozenSet[str]] = None,
+) -> Callable[[int, Optional[str], Optional[str], Optional[str], Optional[str]], int]:
+    """Create a SQLite authorizer restricting execution to SELECT, allowlisted tables, and safe functions."""
+    allowed_lower = (
+        frozenset(str(t).strip().lower() for t in allowed_tables) if allowed_tables is not None else None
+    )
+
+    def _authorizer(
+        action: int,
+        arg1: Optional[str],
+        arg2: Optional[str],
+        db_name: Optional[str],
+        trigger_name: Optional[str],
+    ) -> int:
+        if action == sqlite3.SQLITE_SELECT:
+            return sqlite3.SQLITE_OK
+        if action == sqlite3.SQLITE_READ:
+            table = (arg1 or "").lower()
+            if table in _DENIED_SYSTEM_TABLES or table.startswith("pragma_") or table.startswith("sqlite_"):
+                return sqlite3.SQLITE_DENY
+            if allowed_lower is not None and table not in allowed_lower:
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+        if action == sqlite3.SQLITE_FUNCTION:
+            func = (arg2 or "").lower()
+            return sqlite3.SQLITE_OK if func in _ALLOWED_SQL_FUNCTIONS else sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_DENY
+
+    return _authorizer
+
+
+_readonly_authorizer = _make_readonly_authorizer(None)
 
 
 def execute_readonly(
@@ -316,12 +331,18 @@ def execute_readonly(
     *,
     timeout_seconds: Optional[float] = None,
     max_steps: Optional[int] = None,
+    allowed_tables: Optional[Collection[str]] = None,
 ) -> Dict[str, Any]:
     """Execute a validated query inside a strict read-only, authorizer- and timeout-sandboxed SQLite connection."""
     safe_sql = validate_readonly_sql(sql)
     limit = settings.sql_max_rows if max_rows is None else max(1, int(max_rows))
     timeout = settings.sql_timeout_seconds if timeout_seconds is None else max(0.001, float(timeout_seconds))
     step_cap = settings.sql_max_steps if max_steps is None else max(_PROGRESS_STEP_INTERVAL, int(max_steps))
+    authorizer = (
+        _readonly_authorizer
+        if allowed_tables is None
+        else _make_readonly_authorizer(frozenset(str(t) for t in allowed_tables))
+    )
 
     path = Path(db_path)
     if not path.exists():
@@ -346,7 +367,7 @@ def execute_readonly(
     with closing(open_readonly_sqlite(path)) as conn:
         try:
             conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1_000_000)
-            conn.set_authorizer(_readonly_authorizer)
+            conn.set_authorizer(authorizer)
             conn.set_progress_handler(_progress_cb, _PROGRESS_STEP_INTERVAL)
             with closing(conn.execute(safe_sql)) as cur:
                 columns = [d[0] for d in (cur.description or [])]
@@ -373,14 +394,63 @@ def execute_readonly(
 
 
 class SafeSQLEngine:
-    """Text-to-SQL engine restricted to validated read-only SELECT queries."""
+    """Text-to-SQL engine restricted to validated read-only SELECT queries with table RBAC."""
 
-    def __init__(self, db_path: Optional[Path] = None, llm_client: Optional[LLMClient] = None):
+    def __init__(
+        self,
+        db_path: Optional[Path] = None,
+        llm_client: Optional[LLMClient] = None,
+        *,
+        table_policy: Optional[TableAccessPolicy] = None,
+    ):
         self.db_path = Path(db_path) if db_path else settings.tables_db_path
         self.llm = llm_client or LLMClient()
+        if table_policy is not None:
+            self.table_policy: Optional[TableAccessPolicy] = table_policy
+        elif settings.table_acl_path is not None:
+            self.table_policy = TableAccessPolicy.from_json_file(settings.table_acl_path)
+        else:
+            self.table_policy = None
 
-    def query(self, question: str, max_rows: Optional[int] = None) -> Dict[str, Any]:
-        schema = get_schema_summary(self.db_path)
+    def allowed_tables_for(self, access: Optional[AccessContext] = None) -> Optional[FrozenSet[str]]:
+        """Resolve allowed SQL tables for `access`, or None when no table policy is active."""
+        if self.table_policy is None:
+            if access is not None and not access.roles:
+                return frozenset()
+            return None
+        ctx = access if access is not None else AccessContext.default()
+        all_tables = list_tables(self.db_path)
+        return self.table_policy.allowed_tables_for(ctx, all_tables)
+
+    def query(
+        self,
+        question: str,
+        max_rows: Optional[int] = None,
+        *,
+        access: Optional[AccessContext] = None,
+        allowed_tables: Optional[Collection[str]] = None,
+    ) -> Dict[str, Any]:
+        effective_allowed: Optional[FrozenSet[str]] = (
+            frozenset(str(t) for t in allowed_tables)
+            if allowed_tables is not None
+            else self.allowed_tables_for(access)
+        )
+        if effective_allowed is not None and len(effective_allowed) == 0:
+            return {
+                "sql": "",
+                "columns": [],
+                "rows": [],
+                "row_count": 0,
+                "truncated": False,
+                "error": "No tables accessible for this access context.",
+            }
+
+        schema = get_schema_summary(
+            self.db_path,
+            allowed_tables=effective_allowed,
+            question=question,
+            max_tables=settings.sql_schema_max_tables,
+        )
         if schema == "No tables indexed.":
             return {"sql": "", "columns": [], "rows": [], "row_count": 0, "truncated": False, "error": schema}
 
@@ -393,7 +463,7 @@ class SafeSQLEngine:
         sql = self.llm.complete(prompt=user_prompt, system_prompt=SQL_SYSTEM_PROMPT, temperature=0.0, max_tokens=256)
 
         try:
-            return execute_readonly(self.db_path, sql, max_rows=limit)
+            return execute_readonly(self.db_path, sql, max_rows=limit, allowed_tables=effective_allowed)
         except Exception as first_err:
             # One self-correction attempt on SQL syntax/column errors.
             repair_prompt = (
@@ -407,4 +477,4 @@ class SafeSQLEngine:
             repaired_sql = self.llm.complete(
                 prompt=repair_prompt, system_prompt=SQL_SYSTEM_PROMPT, temperature=0.0, max_tokens=256
             )
-            return execute_readonly(self.db_path, repaired_sql, max_rows=limit)
+            return execute_readonly(self.db_path, repaired_sql, max_rows=limit, allowed_tables=effective_allowed)

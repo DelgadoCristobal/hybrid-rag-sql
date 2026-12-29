@@ -1,9 +1,11 @@
 """Transparent heuristic router and grounded answer synthesizer for docs + read-only SQL."""
 from dataclasses import dataclass, field
+import inspect
 import logging
 import re
 from typing import Any, Dict, List, Optional
 
+from pyme_rag.access import AccessContext, TableAccessPolicy
 from pyme_rag.config import settings
 from pyme_rag.ingestion.table_loader import list_tables
 from pyme_rag.llm import LLMClient
@@ -96,15 +98,50 @@ class PymeAssistant:
         reranker: Optional[CrossEncoderReranker] = None,
         sql_engine: Optional[SafeSQLEngine] = None,
         llm_client: Optional[LLMClient] = None,
+        *,
+        table_policy: Optional[TableAccessPolicy] = None,
+        require_access_context: Optional[bool] = None,
     ):
         self.doc_index = doc_index or HybridDocIndex()
         self.reranker = reranker or CrossEncoderReranker()
-        self.sql_engine = sql_engine or SafeSQLEngine()
+        self.sql_engine = sql_engine or SafeSQLEngine(table_policy=table_policy)
         self.llm = llm_client or LLMClient()
+        self._require_access_context = require_access_context
 
-    def ask(self, question: str, mode: str = "auto") -> AssistantResponse:
+    def _visible_tables(self, access: AccessContext) -> List[str]:
+        all_tables = list_tables(self.sql_engine.db_path)
+        allowed_fn = getattr(self.sql_engine, "allowed_tables_for", None)
+        if callable(allowed_fn):
+            allowed = allowed_fn(access)
+            if allowed is not None:
+                allowed_lower = {t.lower() for t in allowed}
+                return [t for t in all_tables if t.lower() in allowed_lower]
+        return all_tables
+
+    def _query_sql(self, question: str, access: AccessContext) -> Dict[str, Any]:
+        sig = inspect.signature(self.sql_engine.query)
+        if "access" in sig.parameters:
+            return self.sql_engine.query(question, access=access)
+        return self.sql_engine.query(question)
+
+    def ask(
+        self,
+        question: str,
+        mode: str = "auto",
+        *,
+        access: Optional[AccessContext] = None,
+    ) -> AssistantResponse:
+        require_ctx = (
+            settings.require_access_context
+            if self._require_access_context is None
+            else self._require_access_context
+        )
+        if require_ctx and access is None:
+            raise PermissionError("AccessContext is required when require_access_context is enabled.")
+        ctx = access if access is not None else AccessContext.default()
+
         if mode == "auto":
-            tables = list_tables(self.sql_engine.db_path)
+            tables = self._visible_tables(ctx)
             chosen = route_question(question, tables)
         elif mode == "dense":
             chosen = "dense"
@@ -119,7 +156,7 @@ class PymeAssistant:
         sql_result: Optional[Dict[str, Any]] = None
 
         if chosen == "dense":
-            citations = self.doc_index.search_dense(question, top_k=settings.rerank_top_k)
+            citations = self.doc_index.search_dense(question, top_k=settings.rerank_top_k, access=ctx)
         elif chosen in {"docs", "both"}:
             candidates = self.doc_index.search_hybrid(
                 question,
@@ -127,6 +164,7 @@ class PymeAssistant:
                 bm25_top_k=settings.bm25_top_k,
                 rrf_k=settings.rrf_k,
                 top_k=max(settings.dense_top_k, settings.bm25_top_k),
+                access=ctx,
             )
             citations = self.reranker.rerank(
                 question,
@@ -138,7 +176,7 @@ class PymeAssistant:
 
         if chosen in {"sql", "both"}:
             try:
-                sql_result = self.sql_engine.query(question)
+                sql_result = self._query_sql(question, ctx)
             except Exception as exc:
                 logger.warning("SQL path failed: %s", exc)
                 sql_result = {"sql": "", "columns": [], "rows": [], "row_count": 0, "truncated": False, "error": str(exc)}
