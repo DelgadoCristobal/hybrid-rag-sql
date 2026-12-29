@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 import sqlite3
 import threading
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 import unicodedata
 
 import numpy as np
@@ -108,8 +108,25 @@ def _row_to_chunk_dict(row: Tuple[Any, ...]) -> Dict[str, Any]:
     }
 
 
+def _has_global_chunk_id_unique(conn: sqlite3.Connection) -> bool:
+    """Return True if `chunks` has a legacy single-column UNIQUE(chunk_id) constraint."""
+    with closing(conn.execute("PRAGMA index_list(chunks)")) as cur:
+        indexes = cur.fetchall()
+    for idx_row in indexes:
+        idx_name = idx_row[1]
+        is_unique = bool(idx_row[2])
+        if not is_unique:
+            continue
+        escaped = '"' + str(idx_name).replace('"', '""') + '"'
+        with closing(conn.execute(f"PRAGMA index_info({escaped})")) as icur:
+            cols = [r[2] for r in icur.fetchall()]
+        if cols == ["chunk_id"]:
+            return True
+    return False
+
+
 class SQLiteDocumentStore:
-    """SQLite WAL + external-content FTS5 document store with ACL pre-filtering."""
+    """SQLite WAL + external-content FTS5 document store with tenant-scoped ACL pre-filtering."""
 
     def __init__(
         self,
@@ -138,7 +155,7 @@ class SQLiteDocumentStore:
             """
             CREATE TABLE IF NOT EXISTS chunks (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                chunk_id TEXT UNIQUE NOT NULL,
+                chunk_id TEXT NOT NULL,
                 doc_id TEXT NOT NULL,
                 source_path TEXT NOT NULL,
                 filename TEXT NOT NULL,
@@ -150,11 +167,13 @@ class SQLiteDocumentStore:
                 department TEXT NOT NULL DEFAULT 'general',
                 effective_from TEXT,
                 expires_at TEXT,
-                vec_slot INTEGER
+                vec_slot INTEGER,
+                UNIQUE (tenant_id, chunk_id)
             )
             """
         )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_chunks_doc_id ON chunks(doc_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_chunks_tenant_doc ON chunks(tenant_id, doc_id)")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_chunks_acl_dates "
             "ON chunks(tenant_id, department, effective_from, expires_at, vec_slot)"
@@ -207,7 +226,7 @@ class SQLiteDocumentStore:
         )
 
     def _migrate_legacy_v1(self, conn: sqlite3.Connection) -> None:
-        """Migrate a Phase-1 chunks table (without integer id / ACL / FTS5) into the v2 schema."""
+        """Migrate a Phase-1 chunks table (without integer id / ACL / FTS5) into the current schema."""
         with closing(
             conn.execute(
                 "SELECT chunk_id, doc_id, filename, section, page, chunk_index, text, embedding "
@@ -243,9 +262,49 @@ class SQLiteDocumentStore:
                     """,
                     (cid, doc_id, fname, fname, sec or "", page, cidx, text, slots[idx]),
                 )
-                conn.execute("INSERT OR IGNORE INTO chunk_acls (chunk_rowid, role) VALUES (?, 'public')", (cur.lastrowid,))
+                conn.execute(
+                    "INSERT OR IGNORE INTO chunk_acls (chunk_rowid, role) VALUES (?, 'public')",
+                    (cur.lastrowid,),
+                )
 
             conn.execute("DROP TABLE chunks_legacy_v1")
+
+    def _migrate_global_unique_v2(self, conn: sqlite3.Connection) -> None:
+        """Rebuild a pre-fix v2 chunks table replacing global UNIQUE(chunk_id) with UNIQUE(tenant_id, chunk_id)."""
+        saved_acls: List[Tuple[int, str]] = []
+        with closing(
+            conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='chunk_acls'")
+        ) as cur:
+            if cur.fetchone() is not None:
+                with closing(conn.execute("SELECT chunk_rowid, role FROM chunk_acls")) as acur:
+                    saved_acls = [(int(r[0]), str(r[1])) for r in acur.fetchall()]
+
+        with conn:
+            conn.execute("DROP TRIGGER IF EXISTS chunks_ai")
+            conn.execute("DROP TRIGGER IF EXISTS chunks_ad")
+            conn.execute("DROP TRIGGER IF EXISTS chunks_au")
+            conn.execute("DROP TABLE IF EXISTS chunks_fts")
+            conn.execute("DROP TABLE IF EXISTS chunk_acls")
+            conn.execute("ALTER TABLE chunks RENAME TO chunks_legacy_v2")
+            self._create_v2_schema(conn)
+            conn.execute(
+                """
+                INSERT INTO chunks (
+                    id, chunk_id, doc_id, source_path, filename, section, page,
+                    chunk_index, text, tenant_id, department, effective_from, expires_at, vec_slot
+                )
+                SELECT
+                    id, chunk_id, doc_id, source_path, filename, section, page,
+                    chunk_index, text, tenant_id, department, effective_from, expires_at, vec_slot
+                FROM chunks_legacy_v2
+                """
+            )
+            if saved_acls:
+                conn.executemany(
+                    "INSERT OR IGNORE INTO chunk_acls (chunk_rowid, role) VALUES (?, ?)",
+                    saved_acls,
+                )
+            conn.execute("DROP TABLE chunks_legacy_v2")
 
     def init_schema(self) -> None:
         with self._lock:
@@ -292,6 +351,10 @@ class SQLiteDocumentStore:
                     if "vec_slot" not in cols:
                         conn.execute("ALTER TABLE chunks ADD COLUMN vec_slot INTEGER")
 
+            if cols and _has_global_chunk_id_unique(conn):
+                self._migrate_global_unique_v2(conn)
+                return
+
             with closing(
                 conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='chunks_fts'")
             ) as cur:
@@ -302,35 +365,67 @@ class SQLiteDocumentStore:
                 if cols and not fts_existed:
                     conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES ('rebuild')")
 
-    def delete_by_doc_ids(self, doc_ids: Sequence[str]) -> int:
+    def delete_by_doc_ids(self, doc_ids: Sequence[str], *, tenant_id: Optional[str] = None) -> int:
         if not doc_ids:
             return 0
         unique_ids = sorted({str(d) for d in doc_ids})
+        scoped_tenant: Optional[str] = None
+        if tenant_id is not None:
+            scoped_tenant = str(tenant_id).strip()
+            if not scoped_tenant:
+                raise ValueError("tenant_id must be a non-empty string when specified.")
+
         with self._lock:
             conn = self._get_conn()
             with conn:
-                cur = conn.executemany("DELETE FROM chunks WHERE doc_id = ?", [(d,) for d in unique_ids])
+                if scoped_tenant is not None:
+                    cur = conn.executemany(
+                        "DELETE FROM chunks WHERE tenant_id = ? AND doc_id = ?",
+                        [(scoped_tenant, d) for d in unique_ids],
+                    )
+                else:
+                    cur = conn.executemany("DELETE FROM chunks WHERE doc_id = ?", [(d,) for d in unique_ids])
                 self._mutation_seq += 1
                 self._slot_cache.clear()
                 return int(cur.rowcount if cur.rowcount != -1 else 0)
 
     def upsert_chunks(self, chunks: Sequence[Chunk], vec_slots: Sequence[int]) -> int:
-        """Idempotently replace all chunks for doc_ids present in `chunks` and sync ACL + FTS5 tables."""
+        """Idempotently replace chunks scoped by (tenant_id, doc_id) and sync ACL + FTS5 tables."""
         if not chunks:
             return 0
         if len(chunks) != len(vec_slots):
             raise ValueError(f"chunks length ({len(chunks)}) must match vec_slots length ({len(vec_slots)}).")
 
-        doc_ids = sorted({c.doc_id for c in chunks})
+        seen_keys: set[Tuple[str, str]] = set()
+        duplicate_keys: List[str] = []
+        tenant_docs_set: set[Tuple[str, str]] = set()
+        normalized_tenants: List[str] = []
+
+        for chunk in chunks:
+            tenant_id = str(getattr(chunk, "tenant_id", "default") or "").strip()
+            if not tenant_id:
+                raise ValueError("Chunk tenant_id must be a non-empty string.")
+            normalized_tenants.append(tenant_id)
+            key = (tenant_id, chunk.chunk_id)
+            if key in seen_keys:
+                duplicate_keys.append(f"{tenant_id}:{chunk.chunk_id}")
+            else:
+                seen_keys.add(key)
+            tenant_docs_set.add((tenant_id, chunk.doc_id))
+
+        if duplicate_keys:
+            sample = ", ".join(sorted(set(duplicate_keys))[:5])
+            raise ValueError(f"Duplicate chunk_id(s) detected in batch: {sample}")
+
+        tenant_docs = sorted(tenant_docs_set)
         with self._lock:
             conn = self._get_conn()
             with conn:
-                conn.executemany("DELETE FROM chunks WHERE doc_id = ?", [(d,) for d in doc_ids])
+                conn.executemany("DELETE FROM chunks WHERE tenant_id = ? AND doc_id = ?", tenant_docs)
                 cur = conn.cursor()
                 acl_rows: List[Tuple[int, str]] = []
-                for chunk, slot in zip(chunks, vec_slots):
+                for chunk, tenant_id, slot in zip(chunks, normalized_tenants, vec_slots):
                     source_path = getattr(chunk, "source_path", "") or chunk.filename
-                    tenant_id = (getattr(chunk, "tenant_id", "default") or "default").strip()
                     department = (getattr(chunk, "department", "general") or "general").strip().lower()
                     effective_from = getattr(chunk, "effective_from", None)
                     expires_at = getattr(chunk, "expires_at", None)
@@ -374,6 +469,44 @@ class SQLiteDocumentStore:
             self._mutation_seq += 1
             self._slot_cache.clear()
             return len(chunks)
+
+    def active_vector_slots(self) -> List[int]:
+        """Return sorted distinct non-null vec_slot values currently referenced by chunks."""
+        with self._lock:
+            conn = self._get_conn()
+            with closing(
+                conn.execute("SELECT DISTINCT vec_slot FROM chunks WHERE vec_slot IS NOT NULL ORDER BY vec_slot")
+            ) as cur:
+                return [int(r[0]) for r in cur.fetchall()]
+
+    def remap_vector_slots(self, slot_map: Mapping[int, int]) -> int:
+        """Atomically update chunks.vec_slot values according to `slot_map` inside a transaction."""
+        with self._lock:
+            conn = self._get_conn()
+            with closing(
+                conn.execute("SELECT id, vec_slot FROM chunks WHERE vec_slot IS NOT NULL")
+            ) as cur:
+                rows = cur.fetchall()
+
+            updates: List[Tuple[Optional[int], int]] = []
+            for row_id, old_slot in rows:
+                new_slot = slot_map.get(int(old_slot))
+                if new_slot != int(old_slot):
+                    updates.append((new_slot, int(row_id)))
+
+            if not updates:
+                return 0
+
+            with conn:
+                conn.executemany("UPDATE chunks SET vec_slot = ? WHERE id = ?", updates)
+            self._mutation_seq += 1
+            self._slot_cache.clear()
+            return len(updates)
+
+    def clear_slot_cache(self) -> None:
+        """Clear the in-memory eligible_vector_slots LRU cache."""
+        with self._lock:
+            self._slot_cache.clear()
 
     def optimize(self) -> None:
         """Compact FTS5 inverted-index b-tree segments after bulk ingestion."""
@@ -529,7 +662,7 @@ class SQLiteDocumentStore:
             if access is None:
                 sql = (
                     "SELECT doc_id, filename, COUNT(*) FROM chunks "
-                    "GROUP BY doc_id, filename ORDER BY filename"
+                    "GROUP BY tenant_id, doc_id, filename ORDER BY filename"
                 )
                 params: List[Any] = []
             else:
@@ -539,7 +672,7 @@ class SQLiteDocumentStore:
                 sql = (
                     f"SELECT c.doc_id, c.filename, COUNT(*) FROM chunks c "
                     f"WHERE {acl_where} "
-                    f"GROUP BY c.doc_id, c.filename ORDER BY c.filename"
+                    f"GROUP BY c.tenant_id, c.doc_id, c.filename ORDER BY c.filename"
                 )
             with closing(conn.execute(sql, params)) as cur:
                 rows = cur.fetchall()

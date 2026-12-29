@@ -113,16 +113,20 @@ class HybridDocIndex:
         *,
         embeddings: Optional[np.ndarray] = None,
     ) -> int:
-        """Idempotently replace chunks for every doc_id present in `chunks`."""
+        """Idempotently replace chunks scoped by (tenant_id, doc_id)."""
         if not chunks:
             return 0
-        seen_ids: set[str] = set()
+        seen_keys: set[tuple[str, str]] = set()
         duplicate_ids: List[str] = []
         for chunk in chunks:
-            if chunk.chunk_id in seen_ids:
-                duplicate_ids.append(chunk.chunk_id)
+            tenant = str(getattr(chunk, "tenant_id", "default") or "").strip()
+            if not tenant:
+                raise ValueError("Chunk tenant_id must be a non-empty string.")
+            key = (tenant, chunk.chunk_id)
+            if key in seen_keys:
+                duplicate_ids.append(f"{tenant}:{chunk.chunk_id}")
             else:
-                seen_ids.add(chunk.chunk_id)
+                seen_keys.add(key)
         if duplicate_ids:
             sample = ", ".join(sorted(set(duplicate_ids))[:5])
             raise ValueError(f"Duplicate chunk_id(s) detected in batch: {sample}")
@@ -223,6 +227,24 @@ class HybridDocIndex:
             dense_hits = self.search_dense(query, top_k=dense_top_k, access=ctx, query_vector=query_vector)
             bm25_hits = self.search_bm25(query, top_k=bm25_top_k, access=ctx)
             return reciprocal_rank_fusion([dense_hits, bm25_hits], rrf_k=rrf_k, top_k=top_k)
+
+    def delete_by_doc_ids(self, doc_ids: Sequence[str], *, tenant_id: Optional[str] = None) -> int:
+        """Delete chunks matching `doc_ids`, optionally scoped to a single `tenant_id`."""
+        with self._lock:
+            return self._doc_store.delete_by_doc_ids(doc_ids, tenant_id=tenant_id)
+
+    def compact(self) -> Dict[str, int]:
+        """Reclaim dead vector slots by rewriting only active vectors and remapping chunks.vec_slot."""
+        with self._lock:
+            before_capacity = self._vector_store.capacity
+            active_slots = self._doc_store.active_vector_slots()
+            slot_map = self._vector_store.compact(active_slots)
+            remapped = self._doc_store.remap_vector_slots(slot_map)
+            return {
+                "before_capacity": before_capacity,
+                "after_capacity": self._vector_store.capacity,
+                "remapped_chunks": remapped,
+            }
 
     def optimize(self) -> None:
         """Compact underlying document store index structures (e.g., FTS5 segments) after bulk loads."""

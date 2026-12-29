@@ -6,9 +6,10 @@ import uuid
 
 import pandas as pd
 
+from pyme_rag.access import AccessContext
 from pyme_rag.assistant import PymeAssistant
 from pyme_rag.config import settings
-from pyme_rag.ingestion.doc_loader import SUPPORTED_DOC_EXTS, load_document, load_documents_from_dir
+from pyme_rag.ingestion.doc_loader import Chunk, SUPPORTED_DOC_EXTS, load_document, load_documents_from_dir
 from pyme_rag.ingestion.table_loader import SUPPORTED_TABLE_EXTS, list_tables, load_table_file, load_tables_from_dir
 from pyme_rag.retrieval.doc_index import HybridDocIndex
 
@@ -67,6 +68,27 @@ def stage_uploaded_file(
     return tmp_path, display_name
 
 
+def load_uploaded_document(
+    staged_path: Path,
+    *,
+    display_name: str,
+    access: AccessContext,
+    max_chars: Optional[int] = None,
+) -> list[Chunk]:
+    """Load a staged user upload binding ACL metadata strictly to the caller AccessContext."""
+    dept = next(iter(sorted(access.departments)), "general")
+    roles = tuple(sorted(access.roles)) if access.roles else ()
+    return load_document(
+        staged_path,
+        max_chars=settings.chunk_max_chars if max_chars is None else max_chars,
+        display_name=display_name,
+        tenant_id=access.tenant_id,
+        department=dept,
+        acl_roles=roles,
+        allow_frontmatter_acl=False,
+    )
+
+
 def render_app() -> None:
     """Render the Streamlit demo interface."""
     import streamlit as st
@@ -80,6 +102,7 @@ def render_app() -> None:
         return PymeAssistant(doc_index=HybridDocIndex())
 
     assistant = get_assistant()
+    session_access = AccessContext.default()
 
     with st.sidebar:
         st.header("Knowledge Base")
@@ -101,10 +124,11 @@ def render_app() -> None:
                     )
                     suffix = tmp_path.suffix.lower()
                     if suffix in SUPPORTED_DOC_EXTS:
-                        chunks = load_document(
+                        chunks = load_uploaded_document(
                             tmp_path,
-                            max_chars=settings.chunk_max_chars,
                             display_name=safe_name,
+                            access=session_access,
+                            max_chars=settings.chunk_max_chars,
                         )
                         n = assistant.doc_index.index_chunks(chunks)
                         st.success(f"Indexed {n} chunks from {safe_name}.")
@@ -117,7 +141,7 @@ def render_app() -> None:
         st.divider()
         mode = st.selectbox("Mode", ["auto", "hybrid", "dense", "sql"])
         st.subheader("Indexed Documents")
-        for doc in assistant.doc_index.list_documents():
+        for doc in assistant.doc_index.list_documents(access=session_access):
             st.text(f"• {doc['filename']} ({doc['chunks']} chunks)")
         st.subheader("SQL Tables")
         for tbl in list_tables(settings.tables_db_path):
@@ -150,7 +174,7 @@ def render_app() -> None:
             st.markdown(prompt)
         with st.chat_message("assistant"):
             with st.spinner("Searching..."):
-                res = assistant.ask(prompt, mode=mode)
+                res = assistant.ask(prompt, mode=mode, access=session_access)
             st.markdown(res.answer)
             st.caption(f"Route: `{res.route.upper()}` | Abstained: `{res.abstained}`")
             st.session_state.messages.append(
