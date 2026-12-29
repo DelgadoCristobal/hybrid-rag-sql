@@ -10,7 +10,7 @@ import pandas as pd
 import pytest
 from typer.testing import CliRunner
 
-from pyme_rag.access import AccessContext, TableAccessPolicy
+from pyme_rag.access import AccessContext, TableAccessPolicy, TableRule, validate_date_window, validate_iso_date
 from pyme_rag.assistant import ABSTAIN_MESSAGE, PymeAssistant
 from pyme_rag.cli import app
 from pyme_rag.config import settings
@@ -35,6 +35,7 @@ from pyme_rag.retrieval.reranker import CrossEncoderReranker
 from pyme_rag.retrieval.sqlite_store import SQLiteDocumentStore
 from pyme_rag.retrieval.sql_engine import SafeSQLEngine, execute_readonly
 from pyme_rag.retrieval.vector_store import MemmapVectorStore
+from pyme_rag.ui import load_uploaded_document
 
 
 class _DeterministicHashEncoder:
@@ -119,6 +120,118 @@ def test_tenant_isolation_blocks_even_admin_across_tenants(tmp_path):
         assert [d["doc_id"] for d in idx.list_documents(access=acme_admin)] == ["acme_plan.md"]
 
 
+def test_crit1_cross_tenant_same_doc_id_and_chunk_id_isolation(tmp_path):
+    with HybridDocIndex(db_path=tmp_path / "shared_ids.db", encoder=_DeterministicHashEncoder()) as idx:
+        acme_v1 = chunk_markdown_sections(
+            "# Policy\nAcme retention window is 90 days.",
+            doc_id="policy.md",
+            filename="policy.md",
+            tenant_id="acme",
+            department="general",
+            acl_roles=("public",),
+        )
+        globex_v1 = chunk_markdown_sections(
+            "# Policy\nGlobex retention window is 365 days.",
+            doc_id="policy.md",
+            filename="policy.md",
+            tenant_id="globex",
+            department="general",
+            acl_roles=("public",),
+        )
+        # Same chunk_id ("policy.md::chunk_0") across two tenants in one batch must succeed.
+        assert acme_v1[0].chunk_id == globex_v1[0].chunk_id
+        assert idx.index_chunks(acme_v1 + globex_v1) == 2
+
+        acme_ctx = AccessContext(tenant_id="acme", roles=frozenset({"public"}))
+        globex_ctx = AccessContext(tenant_id="globex", roles=frozenset({"public"}))
+        assert idx.count(access=acme_ctx) == 1
+        assert idx.count(access=globex_ctx) == 1
+        assert idx.count() == 2
+
+        # Re-indexing globex's policy.md must NOT overwrite or delete acme's policy.md.
+        globex_v2 = chunk_markdown_sections(
+            "# Policy\nGlobex updated retention window is 730 days.",
+            doc_id="policy.md",
+            filename="policy.md",
+            tenant_id="globex",
+            department="general",
+            acl_roles=("public",),
+        )
+        idx.index_chunks(globex_v2)
+        assert idx.count(access=acme_ctx) == 1
+        assert idx.count(access=globex_ctx) == 1
+        assert "90 days" in idx.search_bm25("retention", access=acme_ctx)[0]["text"]
+        assert "730 days" in idx.search_bm25("retention", access=globex_ctx)[0]["text"]
+
+        # Tenant-scoped delete_by_doc_ids removes only globex's policy.md.
+        idx.delete_by_doc_ids(["policy.md"], tenant_id="globex")
+        assert idx.count(access=globex_ctx) == 0
+        assert idx.count(access=acme_ctx) == 1
+        assert "90 days" in idx.search_bm25("retention", access=acme_ctx)[0]["text"]
+
+
+def test_crit1_prefix_v2_global_unique_migration(tmp_path):
+    db_path = tmp_path / "prefix_v2.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            """
+            CREATE TABLE chunks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chunk_id TEXT UNIQUE NOT NULL,
+                doc_id TEXT NOT NULL,
+                source_path TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                section TEXT NOT NULL DEFAULT '',
+                page INTEGER,
+                chunk_index INTEGER NOT NULL,
+                text TEXT NOT NULL,
+                tenant_id TEXT NOT NULL DEFAULT 'default',
+                department TEXT NOT NULL DEFAULT 'general',
+                effective_from TEXT,
+                expires_at TEXT,
+                vec_slot INTEGER
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE chunk_acls (
+                chunk_rowid INTEGER NOT NULL,
+                role TEXT NOT NULL,
+                PRIMARY KEY (chunk_rowid, role),
+                FOREIGN KEY(chunk_rowid) REFERENCES chunks(id) ON DELETE CASCADE
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO chunks (
+                chunk_id, doc_id, source_path, filename, section, page,
+                chunk_index, text, tenant_id, department, effective_from, expires_at, vec_slot
+            )
+            VALUES ('policy.md::chunk_0', 'policy.md', 'policy.md', 'policy.md', 'S', NULL,
+                    0, 'Acme legacy text.', 'acme', 'general', NULL, NULL, NULL)
+            """
+        )
+        conn.execute("INSERT INTO chunk_acls (chunk_rowid, role) VALUES (1, 'public')")
+        conn.commit()
+    finally:
+        conn.close()
+
+    with HybridDocIndex(db_path=db_path, encoder=_DeterministicHashEncoder()) as idx:
+        globex = chunk_markdown_sections(
+            "# Policy\nGlobex new text.",
+            doc_id="policy.md",
+            filename="policy.md",
+            tenant_id="globex",
+            acl_roles=("public",),
+        )
+        idx.index_chunks(globex)
+        assert idx.count(access=AccessContext(tenant_id="acme", roles=frozenset({"public"}))) == 1
+        assert idx.count(access=AccessContext(tenant_id="globex", roles=frozenset({"public"}))) == 1
+
+
 def test_department_role_isolation_and_empty_roles_fail_closed(tmp_path):
     with HybridDocIndex(db_path=tmp_path / "dept.db", encoder=_DeterministicHashEncoder()) as idx:
         hr_chunks = chunk_markdown_sections(
@@ -194,7 +307,7 @@ def test_department_role_isolation_and_empty_roles_fail_closed(tmp_path):
         assert res_hr.citations[0]["doc_id"] == "hr/bonus.md"
 
 
-# --- Document validity date boundaries ---
+# --- Document validity date boundaries & LOW-2 strict ISO validation ---
 
 
 def test_document_validity_dates_inclusive_boundaries(tmp_path):
@@ -234,7 +347,25 @@ def test_document_validity_dates_inclusive_boundaries(tmp_path):
         assert idx.search_hybrid("SPRING-2026", access=admin_after) == []
 
 
-# --- SQL RBAC isolation & fail-closed TableAccessPolicy ---
+@pytest.mark.parametrize("bad_date", ["20260101", "2026-W01-1", "2026/01/01", "2026-13-01"])
+def test_low2_strict_iso_date_validation_and_inverted_window(bad_date):
+    with pytest.raises(ValueError, match="YYYY-MM-DD"):
+        validate_iso_date(bad_date)
+    with pytest.raises(ValueError, match="YYYY-MM-DD"):
+        AccessContext(as_of=bad_date)
+    with pytest.raises(ValueError, match="after expires_at"):
+        validate_date_window("2026-06-01", "2026-05-31")
+    with pytest.raises(ValueError, match="after expires_at"):
+        chunk_markdown_sections(
+            "# Doc\nBody.",
+            doc_id="d.md",
+            filename="d.md",
+            effective_from="2026-12-31",
+            expires_at="2026-01-01",
+        )
+
+
+# --- SQL RBAC isolation & HIGH-2 tenant + role/department separation ---
 
 
 def test_sql_rbac_hides_schema_and_authorizer_blocks_unauthorized_reads(tmp_path):
@@ -248,7 +379,13 @@ def test_sql_rbac_hides_schema_and_authorizer_blocks_unauthorized_reads(tmp_path
 
     policy_file = tmp_path / "table_acl.json"
     policy_file.write_text(
-        json.dumps({"tables": {"invoices": ["sales", "finance"], "salaries": ["hr"]}, "default_roles": []}),
+        json.dumps(
+            {
+                "tenant_id": "acme",
+                "tables": {"invoices": ["sales", "finance"], "salaries": ["hr"]},
+                "default_roles": [],
+            }
+        ),
         encoding="utf-8",
     )
     policy = TableAccessPolicy.from_json_file(policy_file)
@@ -286,7 +423,6 @@ def test_sql_rbac_hides_schema_and_authorizer_blocks_unauthorized_reads(tmp_path
     engine = SafeSQLEngine(db_path=db_path, llm_client=malicious_llm, table_policy=policy)
     with pytest.raises(sqlite3.DatabaseError, match="prohibited|not authorized"):
         engine.query("Show salaries", access=sales_ctx)
-    # Verify the LLM prompt itself NEVER contained the salaries table schema.
     assert all("TABLE salaries" not in p for p in malicious_llm.prompts)
 
     # HR user can query salaries cleanly.
@@ -294,6 +430,69 @@ def test_sql_rbac_hides_schema_and_authorizer_blocks_unauthorized_reads(tmp_path
     hr_engine = SafeSQLEngine(db_path=db_path, llm_client=hr_llm, table_policy=policy)
     hr_res = hr_engine.query("Show salaries", access=hr_ctx)
     assert hr_res["rows"] == [["Alice", 120000.0]]
+
+
+def test_high2_table_access_policy_tenant_isolation_and_strict_role_vs_department(tmp_path):
+    acme_policy = TableAccessPolicy(
+        {"salaries": TableRule(roles=frozenset({"hr"}), departments=frozenset({"hr"}))},
+        tenant_id="acme",
+    )
+
+    # Cross-tenant admin MUST fail closed and receive 0 tables.
+    other_admin = AccessContext.admin(tenant_id="other_corp")
+    assert acme_policy.allowed_tables_for(other_admin, ["salaries"]) == frozenset()
+
+    # Same-tenant admin sees all tables in that tenant's DB.
+    acme_admin = AccessContext.admin(tenant_id="acme")
+    assert acme_policy.allowed_tables_for(acme_admin, ["salaries"]) == frozenset({"salaries"})
+
+    # Department alone MUST NOT grant role access!
+    public_in_hr_dept = AccessContext(
+        tenant_id="acme",
+        roles=frozenset({"public"}),
+        departments=frozenset({"hr"}),
+    )
+    assert acme_policy.allowed_tables_for(public_in_hr_dept, ["salaries"]) == frozenset()
+
+    # Role without matching restricted department is also denied.
+    hr_role_wrong_dept = AccessContext(
+        tenant_id="acme",
+        roles=frozenset({"hr"}),
+        departments=frozenset({"sales"}),
+    )
+    assert acme_policy.allowed_tables_for(hr_role_wrong_dept, ["salaries"]) == frozenset()
+
+    # Matching BOTH role AND department succeeds.
+    hr_both = AccessContext(
+        tenant_id="acme",
+        roles=frozenset({"hr"}),
+        departments=frozenset({"hr"}),
+    )
+    assert acme_policy.allowed_tables_for(hr_both, ["salaries"]) == frozenset({"salaries"})
+
+    # Multi-tenant JSON policy file support.
+    multi_file = tmp_path / "multi_acl.json"
+    multi_file.write_text(
+        json.dumps(
+            {
+                "tenants": {
+                    "acme": {"invoices": {"roles": ["finance"], "departments": ["finance"]}},
+                    "globex": {"inventory": ["ops"]},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    multi = TableAccessPolicy.from_json_file(multi_file)
+    assert multi.allowed_tables_for(
+        AccessContext(tenant_id="acme", roles=frozenset({"finance"}), departments=frozenset({"finance"})),
+        ["invoices", "inventory"],
+    ) == frozenset({"invoices"})
+    assert multi.allowed_tables_for(
+        AccessContext(tenant_id="acme", roles=frozenset({"public"}), departments=frozenset({"finance"})),
+        ["invoices", "inventory"],
+    ) == frozenset()
+    assert multi.allowed_tables_for(AccessContext.admin(tenant_id="unknown_tenant"), ["invoices"]) == frozenset()
 
 
 # --- require_access_context enforcement ---
@@ -353,7 +552,7 @@ def test_fts5_spanish_diacritics_codes_and_operator_safety(tmp_path):
             assert isinstance(hits, list)
 
 
-# --- MemmapVectorStore accuracy & Windows file-handle safety ---
+# --- MemmapVectorStore accuracy, Windows safety, and MED-2 compact() ---
 
 
 def test_memmap_vector_store_block_streamed_accuracy_and_clean_close():
@@ -366,10 +565,8 @@ def test_memmap_vector_store_block_streamed_accuracy_and_clean_close():
 
     with tempfile.TemporaryDirectory() as tmp_dir:
         base = Path(tmp_dir) / "bench.db"
-        # Use tiny block_size=37 to exercise multi-block streaming + argpartition merge thoroughly.
         with MemmapVectorStore(base, block_size=37) as store:
             slots_1 = store.append_vectors(unit_f32[:100])
-            # Query before second append to force open mmap -> close before resize/append on Windows!
             q = rng.standard_normal(dim).astype(np.float32)
             q /= np.linalg.norm(q)
             pre_hits = store.search(q, np.array(slots_1, dtype=np.int64), np.arange(1, 101, dtype=np.int64), top_k=5)
@@ -380,7 +577,6 @@ def test_memmap_vector_store_block_streamed_accuracy_and_clean_close():
             assert store.dim == dim
             assert store.capacity == n_vecs
 
-            # Subset of unsorted allowed slots across both appends.
             subset = np.array([240, 12, 180, 5, 99, 101, 200, 3, 150, 77, 19, 249], dtype=np.int64)
             ids = subset + 1000
             hits = store.search(q, subset, ids, top_k=6)
@@ -396,7 +592,6 @@ def test_memmap_vector_store_block_streamed_accuracy_and_clean_close():
             for act, exp in zip(actual_vals, expected_vals):
                 assert abs(act - exp) < 1e-2
 
-        # Exiting context manager must allow immediate Windows file unlink with zero WinError 32.
         vec_file = Path(tmp_dir) / "bench.vectors.f16"
         meta_file = Path(tmp_dir) / "bench.vectors.meta.json"
         assert vec_file.exists() and meta_file.exists()
@@ -404,7 +599,55 @@ def test_memmap_vector_store_block_streamed_accuracy_and_clean_close():
         meta_file.unlink()
 
 
-# --- Cached schema introspection & $0 schema linking ---
+def test_med2_compact_reclaims_dead_slots_and_preserves_dense_results():
+    enc = _DeterministicHashEncoder(dim=32)
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        db_path = Path(tmp_dir) / "compact.db"
+        with HybridDocIndex(db_path=db_path, encoder=enc) as idx:
+            d1 = chunk_markdown_sections("# Alpha\nAlpha quantum warranty 99.", doc_id="a.md", filename="a.md")
+            d2 = chunk_markdown_sections("# Beta\nBeta logistics routing 42.", doc_id="b.md", filename="b.md")
+            idx.index_chunks(d1 + d2)
+            assert idx.vector_store.capacity == 2
+
+            # Re-index a.md twice to create dead slots.
+            for rev in ("v2", "v3"):
+                d1_rev = chunk_markdown_sections(
+                    f"# Alpha\nAlpha quantum warranty 99 revision {rev}.",
+                    doc_id="a.md",
+                    filename="a.md",
+                )
+                idx.index_chunks(d1_rev)
+
+            assert idx.count() == 2
+            assert idx.vector_store.capacity == 4
+
+            before_hits = idx.search_dense("Alpha quantum warranty", top_k=2)
+            stats = idx.compact()
+            assert stats["before_capacity"] == 4
+            assert stats["after_capacity"] == 2
+            assert idx.vector_store.capacity == idx.count() == 2
+
+            after_hits = idx.search_dense("Alpha quantum warranty", top_k=2)
+            assert [h["doc_id"] for h in after_hits] == [h["doc_id"] for h in before_hits]
+            assert after_hits[0]["doc_id"] == "a.md"
+            assert abs(after_hits[0]["score"] - before_hits[0]["score"]) < 1e-5
+
+            # Second reader sees rapid consecutive appends via (mtime_ns, meta_size, vec_size) signature.
+            with MemmapVectorStore(db_path) as reader:
+                assert reader.capacity == 2
+                idx.vector_store.append_vectors(np.ones((1, 32), dtype=np.float32))
+                assert reader.capacity == 3
+                idx.vector_store.append_vectors(np.ones((2, 32), dtype=np.float32))
+                assert reader.capacity == 5
+
+        # Clean Windows unlink after compact + context exit.
+        for fname in ("compact.db", "compact.vectors.f16", "compact.vectors.meta.json"):
+            p = Path(tmp_dir) / fname
+            if p.exists():
+                p.unlink()
+
+
+# --- Cached schema introspection, $0 schema linking, and LOW-2 max_tables cap ---
 
 
 def test_schema_summary_cache_invalidation_and_zero_cost_schema_linking(tmp_path, monkeypatch):
@@ -439,6 +682,10 @@ def test_schema_summary_cache_invalidation_and_zero_cost_schema_linking(tmp_path
     assert "TABLE facturas_clientes" in s1
     assert s1.count("TABLE ") == 5
 
+    # LOW-2: max_tables cap applies even when question is None/empty.
+    s_no_q = get_schema_summary(db_path, question=None, max_tables=5)
+    assert s_no_q.count("TABLE ") == 5
+
     # Schema linking directly ranks matching table first.
     picked = select_relevant_tables(
         "importe vencimiento facturas",
@@ -458,10 +705,72 @@ def test_schema_summary_cache_invalidation_and_zero_cost_schema_linking(tmp_path
     assert "TABLE inventario" in s3
 
 
-# --- Frontmatter, acl_manifest.json, folder inference, CLI ingest flags, legacy migration ---
+# --- HIGH-1 Frontmatter spoofing prevention, manifest precedence, UI upload, CLI flags ---
 
 
-def test_frontmatter_manifest_folder_inference_and_cli_ingest(tmp_path, monkeypatch):
+def test_high1_untrusted_frontmatter_ignored_manifest_precedence_and_empty_tenant(tmp_path):
+    spoofed_md = (
+        "---\n"
+        "tenant_id: victim_corp\n"
+        "department: general\n"
+        "acl_roles: [public, admin]\n"
+        "effective_from: 2020-01-01\n"
+        "expires_at: 2099-12-31\n"
+        "---\n"
+        "# Spoofed\nUntrusted payload body.\n"
+    )
+    doc_path = tmp_path / "spoofed.md"
+    doc_path.write_text(spoofed_md, encoding="utf-8")
+
+    # (a) Default allow_frontmatter_acl=False strips frontmatter AND ignores spoofed ACLs.
+    untrusted_chunks = load_document(doc_path)
+    assert len(untrusted_chunks) == 1
+    assert untrusted_chunks[0].tenant_id == "default"
+    assert untrusted_chunks[0].department == "general"
+    assert untrusted_chunks[0].acl_roles == ("public",)
+    assert untrusted_chunks[0].effective_from is None
+    assert untrusted_chunks[0].expires_at is None
+    assert "victim_corp" not in untrusted_chunks[0].text
+    assert "Untrusted payload body." in untrusted_chunks[0].text
+
+    # UI upload helper binds chunks strictly to caller AccessContext even if frontmatter tries to spoof.
+    uploader_ctx = AccessContext(tenant_id="acme", roles=frozenset({"sales"}), departments=frozenset({"sales"}))
+    uploaded = load_uploaded_document(doc_path, display_name="spoofed.md", access=uploader_ctx)
+    assert uploaded[0].tenant_id == "acme"
+    assert uploaded[0].department == "sales"
+    assert uploaded[0].acl_roles == ("sales",)
+    assert "victim_corp" not in uploaded[0].text
+
+    # (b) Operator acl_manifest.json ALWAYS overrides frontmatter even when allow_frontmatter_acl=True.
+    docs_dir = tmp_path / "repo_docs"
+    (docs_dir / "legal").mkdir(parents=True)
+    (docs_dir / "legal" / "secret.md").write_text(spoofed_md, encoding="utf-8")
+    (docs_dir / "acl_manifest.json").write_text(
+        json.dumps(
+            {
+                "legal/": {
+                    "tenant_id": "acme",
+                    "department": "legal",
+                    "acl_roles": ["legal"],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    manifest_chunks = load_documents_from_dir(docs_dir, allow_frontmatter_acl=True)
+    assert len(manifest_chunks) == 1
+    assert manifest_chunks[0].tenant_id == "acme"
+    assert manifest_chunks[0].department == "legal"
+    assert manifest_chunks[0].acl_roles == ("legal",)
+
+    # (c) Explicit whitespace-only tenant_id MUST raise ValueError (never silently default).
+    with pytest.raises(ValueError, match="tenant_id"):
+        load_document(doc_path, tenant_id="   ")
+    with pytest.raises(ValueError, match="tenant_id"):
+        chunk_markdown_sections("# X\nY", doc_id="x.md", filename="x.md", tenant_id="   ")
+
+
+def test_frontmatter_manifest_folder_inference_and_cli_flags(tmp_path, monkeypatch):
     raw_md = (
         "---\n"
         "tenant_id: acme\n"
@@ -491,7 +800,7 @@ def test_frontmatter_manifest_folder_inference_and_cli_ingest(tmp_path, monkeypa
         encoding="utf-8",
     )
 
-    chunks = load_documents_from_dir(docs_dir, infer_department_from_folders=True)
+    chunks = load_documents_from_dir(docs_dir, infer_department_from_folders=True, allow_frontmatter_acl=True)
     by_doc = {c.doc_id: c for c in chunks}
     assert by_doc["hr/handbook.md"].tenant_id == "acme"
     assert by_doc["hr/handbook.md"].department == "hr"
@@ -500,8 +809,8 @@ def test_frontmatter_manifest_folder_inference_and_cli_ingest(tmp_path, monkeypa
     assert by_doc["legal/nda.md"].acl_roles == ("legal", "compliance")
     assert "effective_from" not in by_doc["legal/nda.md"].text
 
-    # Single-file load_document strips frontmatter cleanly.
-    single_chunks = load_document(docs_dir / "legal" / "nda.md")
+    # Single-file load_document with explicit opt-in parses frontmatter metadata.
+    single_chunks = load_document(docs_dir / "legal" / "nda.md", allow_frontmatter_acl=True)
     assert single_chunks[0].tenant_id == "acme"
     assert "Confidential clauses." in single_chunks[0].text
 
@@ -545,6 +854,12 @@ def test_frontmatter_manifest_folder_inference_and_cli_ingest(tmp_path, monkeypa
         assert len(hits) == 1
         assert hits[0]["tenant_id"] == "acme"
         assert hits[0]["department"] == "finance"
+
+    # LOW-1: CLI ask --help exposes --tenant, --department, --roles, and --as-of.
+    ask_help = runner.invoke(app, ["ask", "--help"])
+    assert ask_help.exit_code == 0
+    for flag in ("--tenant", "--department", "--roles", "--as-of"):
+        assert flag in ask_help.output
 
 
 def test_legacy_phase1_sqlite_migration(tmp_path):
