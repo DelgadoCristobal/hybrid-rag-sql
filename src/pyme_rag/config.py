@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Optional
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -22,7 +23,10 @@ class Settings(BaseSettings):
     sql_max_rows: int = 50
     sql_timeout_seconds: float = 2.0
     sql_max_steps: int = 5_000_000
+    sql_schema_max_tables: int = 8
     max_upload_bytes: int = 25 * 1024 * 1024
+    table_acl_path: Optional[Path] = None
+    require_access_context: bool = False
 
     @property
     def docs_db_path(self) -> Path:
