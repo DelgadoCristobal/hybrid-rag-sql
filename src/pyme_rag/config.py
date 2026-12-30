@@ -25,6 +25,10 @@ class Settings(BaseSettings):
     sql_max_steps: int = 5_000_000
     sql_schema_max_tables: int = 8
     max_upload_bytes: int = 25 * 1024 * 1024
+    max_file_bytes: int = 25 * 1024 * 1024
+    max_pdf_pages: int = 500
+    max_zip_uncompressed_bytes: int = 100 * 1024 * 1024
+    max_zip_ratio: float = 100.0
     table_acl_path: Optional[Path] = None
     require_access_context: bool = False
 

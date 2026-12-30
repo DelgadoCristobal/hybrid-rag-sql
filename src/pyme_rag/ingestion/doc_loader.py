@@ -2,11 +2,16 @@
 from dataclasses import dataclass
 import hashlib
 import json
+import logging
 from pathlib import Path
 import re
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from pyme_rag.access import validate_date_window, validate_iso_date
+from pyme_rag.config import settings
+from pyme_rag.ingestion.guards import _validate_file_guards
+
+logger = logging.getLogger(__name__)
 
 SUPPORTED_DOC_EXTS = {".md", ".markdown", ".txt", ".pdf", ".docx"}
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
@@ -355,6 +360,8 @@ def resolve_document_metadata_and_hash(
     if suffix not in SUPPORTED_DOC_EXTS:
         raise ValueError(f"Unsupported document extension '{suffix}' for {file_path.name}")
 
+    _validate_file_guards(file_path)
+
     meta: Dict[str, Any] = {
         "tenant_id": "default",
         "department": "general",
@@ -472,6 +479,57 @@ def discover_documents_in_dir(
     return discovered
 
 
+def _docx_table_to_markdown(table: Any) -> str:
+    """Render a python-docx Table into a clean Markdown pipe table."""
+    rows: List[List[str]] = []
+    for row in table.rows:
+        cells = [" ".join(cell.text.split()).replace("|", "\\|") for cell in row.cells]
+        if any(cells):
+            rows.append(cells)
+    if not rows:
+        return ""
+    num_cols = max(len(r) for r in rows)
+    padded = [r + [""] * (num_cols - len(r)) for r in rows]
+    header_line = "| " + " | ".join(padded[0]) + " |"
+    sep_line = "| " + " | ".join("---" for _ in range(num_cols)) + " |"
+    body_lines = ["| " + " | ".join(r) + " |" for r in padded[1:]]
+    return "\n".join([header_line, sep_line, *body_lines])
+
+
+def _extract_docx_markdown(file_path: Path) -> str:
+    """Extract paragraphs and tables in exact document order from a .docx body."""
+    import docx
+    from docx.oxml.table import CT_Tbl
+    from docx.oxml.text.paragraph import CT_P
+    from docx.table import Table as DocxTable
+    from docx.text.paragraph import Paragraph as DocxParagraph
+
+    document = docx.Document(file_path)
+    blocks: List[str] = []
+    for child in document.element.body.iterchildren():
+        if isinstance(child, CT_P):
+            p = DocxParagraph(child, document)
+            txt = p.text.strip()
+            if not txt:
+                continue
+            style = (p.style.name if p.style else "").lower()
+            if "heading 1" in style:
+                blocks.append(f"# {txt}")
+            elif "heading 2" in style:
+                blocks.append(f"## {txt}")
+            elif "heading 3" in style:
+                blocks.append(f"### {txt}")
+            elif "heading 4" in style:
+                blocks.append(f"#### {txt}")
+            else:
+                blocks.append(txt)
+        elif isinstance(child, CT_Tbl):
+            md_table = _docx_table_to_markdown(DocxTable(child, document))
+            if md_table:
+                blocks.append(md_table)
+    return "\n\n".join(blocks)
+
+
 def load_document(
     path: Path,
     max_chars: int = 500,
@@ -499,6 +557,10 @@ def load_document(
         raise FileNotFoundError(f"Document not found: {file_path}")
 
     suffix = file_path.suffix.lower()
+    if suffix not in SUPPORTED_DOC_EXTS:
+        raise ValueError(f"Unsupported document extension '{suffix}' for {file_path.name}")
+
+    _validate_file_guards(file_path)
     effective_filename = display_name if display_name is not None else file_path.name
     effective_doc_id = doc_id if doc_id is not None else effective_filename
     source_path = effective_filename
@@ -561,11 +623,19 @@ def load_document(
         import fitz
 
         chunks: List[Chunk] = []
+        max_pages = int(settings.max_pdf_pages)
         with fitz.open(file_path) as pdf:
+            page_count = len(pdf)
+            if page_count > max_pages:
+                raise ValueError(
+                    f"PDF '{effective_filename}' has {page_count} pages, exceeding max_pdf_pages ({max_pages})."
+                )
+            non_empty_pages = 0
             for page_num, page in enumerate(pdf, start=1):
                 page_text = (page.get_text("text") or "").strip()
                 if not page_text:
                     continue
+                non_empty_pages += 1
                 chunks.extend(
                     chunk_markdown_sections(
                         page_text,
@@ -582,28 +652,20 @@ def load_document(
                         expires_at=meta["expires_at"],
                     )
                 )
+            if page_count > 0 and non_empty_pages == 0:
+                warn_msg = (
+                    f"Scanned or image-only PDF detected (0 extractable text across {page_count} page(s)): "
+                    f"'{effective_filename}'. OCR is required to index its contents."
+                )
+                logger.warning(warn_msg)
+                if warnings is not None:
+                    warnings.append(warn_msg)
         return chunks
 
     if suffix == ".docx":
-        import docx
-
-        document = docx.Document(file_path)
-        lines: List[str] = []
-        for p in document.paragraphs:
-            txt = p.text.strip()
-            if not txt:
-                continue
-            style = (p.style.name if p.style else "").lower()
-            if "heading 1" in style:
-                lines.append(f"# {txt}")
-            elif "heading 2" in style:
-                lines.append(f"## {txt}")
-            elif "heading 3" in style:
-                lines.append(f"### {txt}")
-            else:
-                lines.append(txt)
+        docx_markdown = _extract_docx_markdown(file_path)
         return chunk_markdown_sections(
-            "\n\n".join(lines),
+            docx_markdown,
             doc_id=effective_doc_id,
             filename=effective_filename,
             max_chars=max_chars,
@@ -629,6 +691,7 @@ def load_documents_from_dir(
     expires_at: Optional[str] = None,
     infer_department_from_folders: bool = False,
     allow_frontmatter_acl: bool = False,
+    warnings: Optional[List[str]] = None,
 ) -> List[Chunk]:
     """Recursively load all supported documents in deterministic sorted order, skipping symlinks and junctions."""
     base = Path(directory)
@@ -675,6 +738,7 @@ def load_documents_from_dir(
                 default_metadata=folder_defaults,
                 manifest_metadata=manifest_meta,
                 allow_frontmatter_acl=allow_frontmatter_acl,
+                warnings=warnings,
             )
         )
     return all_chunks

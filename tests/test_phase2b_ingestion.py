@@ -1,17 +1,23 @@
 """Deterministic $0 tests for Phase 2B: incremental ingestion, file guards, hierarchical chunking, and reranker."""
 import hashlib
 import os
+from pathlib import Path
 import sqlite3
 from typing import List
+import zipfile
 
+import docx
+import fitz
 import numpy as np
+import pandas as pd
 import pytest
 from typer.testing import CliRunner
 
 from pyme_rag.access import AccessContext
 from pyme_rag.cli import app
 from pyme_rag.config import settings
-from pyme_rag.ingestion.doc_loader import Chunk, chunk_markdown_sections
+from pyme_rag.ingestion.doc_loader import Chunk, chunk_markdown_sections, load_document
+from pyme_rag.ingestion.table_loader import load_table_file
 from pyme_rag.retrieval.doc_index import HybridDocIndex, IngestReport, tokenize_for_bm25
 from pyme_rag.retrieval.sqlite_store import SQLiteDocumentStore
 from pyme_rag.retrieval.vector_store import MemmapVectorStore
@@ -373,3 +379,133 @@ def test_memmap_compact_removes_temp_files_when_os_replace_raises(tmp_path, monk
         leftover_tmps = list(tmp_path.glob("*.tmp"))
         assert leftover_tmps == [], f"Leftover temp files not cleaned up: {leftover_tmps}"
         assert store.capacity == 4
+
+
+# --- HIGH-06: File Guards, Zip-Bomb Protection, DOCX Tables, PDF Caps & Scanned Warning ---
+
+
+def test_docx_preserves_document_order_and_renders_markdown_pipe_table(tmp_path):
+    docx_path = tmp_path / "pricing.docx"
+    document = docx.Document()
+    document.add_heading("Commercial Policy", level=1)
+    document.add_paragraph("Intro paragraph BEFORE_TABLE_MARKER.")
+    table = document.add_table(rows=3, cols=2)
+    table.cell(0, 0).text = "Tier"
+    table.cell(0, 1).text = "Discount"
+    table.cell(1, 0).text = "Silver"
+    table.cell(1, 1).text = "10%"
+    table.cell(2, 0).text = "Gold"
+    table.cell(2, 1).text = "25%"
+    document.add_paragraph("Closing paragraph AFTER_TABLE_MARKER.")
+    document.save(docx_path)
+
+    chunks = load_document(docx_path, max_chars=2000)
+    assert len(chunks) == 1
+    body = chunks[0].text
+    assert "| Tier | Discount |" in body
+    assert "| --- | --- |" in body
+    assert "| Gold | 25% |" in body
+
+    # Document order strictly preserved: intro -> table -> closing.
+    pos_before = body.index("BEFORE_TABLE_MARKER")
+    pos_table = body.index("| Gold | 25% |")
+    pos_after = body.index("AFTER_TABLE_MARKER")
+    assert pos_before < pos_table < pos_after
+
+
+def test_pdf_page_cap_raises_and_scanned_pdf_emits_warning_in_report_and_cli(tmp_path, monkeypatch):
+    # 1) Page-cap enforcement on a real multi-page PDF.
+    big_pdf = tmp_path / "many_pages.pdf"
+    pdf = fitz.open()
+    for i in range(5):
+        page = pdf.new_page()
+        page.insert_text((72, 72), f"Page {i + 1} content.")
+    pdf.save(big_pdf)
+    pdf.close()
+
+    monkeypatch.setattr(settings, "max_pdf_pages", 3)
+    with pytest.raises(ValueError, match="max_pdf_pages"):
+        load_document(big_pdf)
+
+    # 2) Blank / scanned image-only PDF emits a clear warning in IngestReport.warnings and CLI.
+    monkeypatch.setattr(settings, "max_pdf_pages", 500)
+    docs_dir = tmp_path / "pdf_docs"
+    docs_dir.mkdir()
+    scanned_pdf = docs_dir / "scanned_invoice.pdf"
+    blank = fitz.open()
+    blank.new_page()
+    blank.new_page()
+    blank.save(scanned_pdf)
+    blank.close()
+
+    enc = _CountingHashEncoder(dim=32)
+    with HybridDocIndex(db_path=tmp_path / "pdf.db", encoder=enc) as idx:
+        report = idx.ingest_directory(docs_dir)
+        assert report.warnings
+        assert any("scanned" in w.lower() and "scanned_invoice.pdf" in w for w in report.warnings)
+        assert idx.count() == 0
+
+    # Verify CLI displays the warning to the user.
+    monkeypatch.setattr(settings, "storage_dir", tmp_path / "cli_pdf_storage")
+    monkeypatch.setattr("pyme_rag.retrieval.doc_index._default_encoder", lambda _m: _CountingHashEncoder(dim=32))
+    runner = CliRunner()
+    cli_res = runner.invoke(
+        app,
+        ["ingest", "--docs", str(docs_dir), "--tables", str(tmp_path / "no_tables")],
+    )
+    assert cli_res.exit_code == 0, cli_res.output
+    assert "WARNING" in cli_res.output
+    assert "scanned_invoice.pdf" in cli_res.output
+
+
+def _make_zip_bomb(path: Path, payload_bytes: int) -> None:
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        zf.writestr("word/document.xml", b"0" * payload_bytes)
+
+
+def test_file_guards_reject_oversized_and_zip_bombs_before_parsing(tmp_path, monkeypatch):
+    # Guard parsers so any call fails the test immediately.
+    def _must_not_parse(*args, **kwargs):
+        raise AssertionError("Parser was invoked despite file guard violation!")
+
+    monkeypatch.setattr(docx, "Document", _must_not_parse)
+    monkeypatch.setattr(pd, "read_excel", _must_not_parse)
+    monkeypatch.setattr(pd, "read_csv", _must_not_parse)
+
+    # 1) Oversized file rejected before parsing (both doc_loader and table_loader).
+    big_txt = tmp_path / "huge.txt"
+    big_txt.write_bytes(b"a" * 2048)
+    big_csv = tmp_path / "huge.csv"
+    big_csv.write_bytes(b"a,b\n" + b"1,2\n" * 600)
+
+    monkeypatch.setattr(settings, "max_file_bytes", 1024)
+    with pytest.raises(ValueError, match="max_file_bytes"):
+        load_document(big_txt)
+    with pytest.raises(ValueError, match="max_file_bytes"):
+        load_table_file(big_csv, tmp_path / "tables.db")
+
+    # 2) Zip-bomb ratio limit rejected for both .docx and .xlsx before parsers run.
+    monkeypatch.setattr(settings, "max_file_bytes", 25 * 1024 * 1024)
+    monkeypatch.setattr(settings, "max_zip_uncompressed_bytes", 100 * 1024 * 1024)
+    monkeypatch.setattr(settings, "max_zip_ratio", 100.0)
+
+    ratio_docx = tmp_path / "ratio_bomb.docx"
+    ratio_xlsx = tmp_path / "ratio_bomb.xlsx"
+    # 500 KB of zeros compresses to ~550 bytes (~900x ratio >> 100x).
+    _make_zip_bomb(ratio_docx, 500_000)
+    _make_zip_bomb(ratio_xlsx, 500_000)
+
+    with pytest.raises(ValueError, match="max_zip_ratio"):
+        load_document(ratio_docx)
+    with pytest.raises(ValueError, match="max_zip_ratio"):
+        load_table_file(ratio_xlsx, tmp_path / "tables.db")
+
+    # 3) Zip-bomb total uncompressed size limit rejected for both .docx and .xlsx.
+    monkeypatch.setattr(settings, "max_zip_ratio", 10_000.0)
+    monkeypatch.setattr(settings, "max_zip_uncompressed_bytes", 100_000)
+
+    with pytest.raises(ValueError, match="max_zip_uncompressed_bytes"):
+        load_document(ratio_docx)
+    with pytest.raises(ValueError, match="max_zip_uncompressed_bytes"):
+        load_table_file(ratio_xlsx, tmp_path / "tables.db")
+

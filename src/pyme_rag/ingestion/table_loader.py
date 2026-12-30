@@ -9,6 +9,8 @@ import unicodedata
 
 import pandas as pd
 
+from pyme_rag.ingestion.guards import _validate_file_guards
+
 SUPPORTED_TABLE_EXTS = {".csv", ".xlsx", ".xls"}
 _SAMPLE_SCAN_LIMIT = 25
 _MAX_SAMPLES_PER_COL = 3
@@ -173,9 +175,14 @@ def load_table_file(
     if not path.exists():
         raise FileNotFoundError(f"Table file not found: {path}")
 
+    suffix = path.suffix.lower()
+    if suffix not in SUPPORTED_TABLE_EXTS:
+        raise ValueError(f"Unsupported table extension '{suffix}' for {path.name}")
+
+    _validate_file_guards(path)
+
     db_path = Path(db_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    suffix = path.suffix.lower()
     base_stem = Path(display_name).stem if display_name else path.stem
 
     sheets: Dict[str, pd.DataFrame] = {}
