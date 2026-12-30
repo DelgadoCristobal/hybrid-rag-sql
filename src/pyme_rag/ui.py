@@ -61,15 +61,18 @@ def _consume_balanced_parens(text: str, start: int) -> int:
     return i if depth == 0 else -1
 
 
-def _image_placeholder(alt: str) -> str:
+_MAX_SANITIZE_PASSES = 5
+_RAW_IMG_MARKER_RE = re.compile(r"!\[|<img\b", re.IGNORECASE)
+
+
+def _image_placeholder(alt: str, *, strip_markers: bool = False) -> str:
     clean_alt = alt.strip()
+    if strip_markers:
+        clean_alt = _RAW_IMG_MARKER_RE.sub("", clean_alt).strip()
     return f"[external image removed: {clean_alt}]" if clean_alt else "[external image removed]"
 
 
-def sanitize_markdown(text: str) -> str:
-    """Neutralize all Markdown image forms (inline, reference, nested alt, angle/title) and HTML <img> tags."""
-    if not text:
-        return ""
+def _sanitize_markdown_once(text: str, *, strip_markers: bool = False) -> str:
     cleaned = _HTML_IMG_RE.sub("[external image removed]", text)
 
     out: list[str] = []
@@ -97,7 +100,7 @@ def sanitize_markdown(text: str) -> str:
                 if j < n and cleaned[j] == "(":
                     end_paren = _consume_balanced_parens(cleaned, j)
                     if end_paren != -1:
-                        out.append(_image_placeholder(alt))
+                        out.append(_image_placeholder(alt, strip_markers=strip_markers))
                         i = end_paren
                         continue
                 # Case 2: Full or collapsed reference image ![alt][ref] / ![alt][]
@@ -107,13 +110,13 @@ def sanitize_markdown(text: str) -> str:
                         ref_label = cleaned[j + 1 : end_ref].strip() or alt.strip()
                         if ref_label:
                             removed_refs.add(ref_label.lower())
-                        out.append(_image_placeholder(alt))
+                        out.append(_image_placeholder(alt, strip_markers=strip_markers))
                         i = end_ref + 1
                         continue
                 # Case 3: Shortcut reference image ![ref]
                 if alt.strip():
                     removed_refs.add(alt.strip().lower())
-                out.append(_image_placeholder(alt))
+                out.append(_image_placeholder(alt, strip_markers=strip_markers))
                 i = j
                 continue
         out.append(cleaned[i])
@@ -133,6 +136,21 @@ def sanitize_markdown(text: str) -> str:
             kept_lines.append(line)
         result = "".join(kept_lines)
     return result
+
+
+def sanitize_markdown(text: str) -> str:
+    """Neutralize all Markdown image forms (including nested) and HTML <img> tags via bounded fixed-point loop."""
+    if not text:
+        return ""
+    current = text
+    for pass_idx in range(_MAX_SANITIZE_PASSES):
+        updated = _sanitize_markdown_once(current, strip_markers=(pass_idx == _MAX_SANITIZE_PASSES - 1))
+        if updated == current:
+            break
+        current = updated
+    if _RAW_IMG_MARKER_RE.search(current):
+        current = _RAW_IMG_MARKER_RE.sub("", current)
+    return current
 
 
 def _sanitize_ui_error(exc: Exception, fallback: str, *, expose_value_error: bool = False) -> str:

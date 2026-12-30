@@ -20,7 +20,7 @@ _SECRET_PATTERNS = (
     (re.compile(r"(?i)([?&](?:api_?key|key|token|access_?token|auth_?token)=)[^&\s\"',;}]+"), r"\1[REDACTED]"),
     (
         re.compile(
-            r"(?i)\b((?:x-(?:[a-z0-9]+-)*)?(?:api-?key|auth-?token|access-?token))(\s*[:=]\s*[\"']?)[^\s\"',;}]+"
+            r"(?i)\b((?:x-(?:[a-z0-9]+-)*)?(?:api-?key|auth-?token|access-?token))([\"']?\s*[:=]\s*[\"']?)[^\s\"',;}]+"
         ),
         r"\1\2[REDACTED]",
     ),

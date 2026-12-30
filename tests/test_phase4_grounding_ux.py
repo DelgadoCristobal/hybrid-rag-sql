@@ -635,6 +635,9 @@ def test_review_high1_sanitize_markdown_bypasses_and_citation_rendering():
         "![ref]\n\n[ref]: data:image/svg+xml,<svg/>",
         '<img src="https://evil.test/pixel.gif" onerror="alert(1)">',
         "<IMG SRC=//evil.test/x.png",
+        "![![inner](https://evil.test/p.png)]",
+        "![![inner](https://evil.test/p.png)](https://evil.test/outer.png)",
+        "![![![a](https://evil.test/p.png)]]",
     ]
     for raw in payloads:
         sanitized = sanitize_markdown(raw)
@@ -707,6 +710,8 @@ def test_review_high2_redact_secrets_formats_and_chained_cause():
         ("auth_token=authTokSecret789", "authTokSecret789"),
         ("x-api-key: xApiKeySecret111", "xApiKeySecret111"),
         ("X-Goog-Api-Key: googKeySecret222", "googKeySecret222"),
+        ('{"x-api-key": "json_header_secret_999"}', "json_header_secret_999"),
+        ("{'X-Goog-Api-Key': 'dict_goog_secret_999'}", "dict_goog_secret_999"),
         ("gsk_groqSecretKey333444", "groqSecretKey333444"),
     ]
     for raw, leaked in samples:
