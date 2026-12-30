@@ -638,6 +638,7 @@ def test_review_high1_sanitize_markdown_bypasses_and_citation_rendering():
         "![![inner](https://evil.test/p.png)]",
         "![![inner](https://evil.test/p.png)](https://evil.test/outer.png)",
         "![![![a](https://evil.test/p.png)]]",
+        "!![[a](https://evil.test/p.png)",
     ]
     for raw in payloads:
         sanitized = sanitize_markdown(raw)

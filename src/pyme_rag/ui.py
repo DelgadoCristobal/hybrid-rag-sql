@@ -148,8 +148,8 @@ def sanitize_markdown(text: str) -> str:
         if updated == current:
             break
         current = updated
-    if _RAW_IMG_MARKER_RE.search(current):
-        current = _RAW_IMG_MARKER_RE.sub("", current)
+    while _RAW_IMG_MARKER_RE.search(current):
+        current = _sanitize_markdown_once(_RAW_IMG_MARKER_RE.sub("", current, count=1), strip_markers=True)
     return current
 
 
