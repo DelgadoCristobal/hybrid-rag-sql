@@ -3,7 +3,7 @@ import logging
 import threading
 from typing import Any, Dict, List, Optional
 
-from pyme_rag.config import settings
+from pyme_rag.config import Settings, settings
 
 logger = logging.getLogger(__name__)
 _ENCODER_CACHE: Dict[str, Any] = {}
@@ -12,29 +12,43 @@ _MAX_VALID_TOKEN_LIMIT = 100_000
 _CHARS_PER_TOKEN = 3
 
 
-class CrossEncoderReranker:
-    """Lazy-loading Cross-Encoder reranker with injectable encoder for offline tests."""
+def _default_reranker_encoder(model_name: str):
+    with _ENCODER_CACHE_LOCK:
+        if model_name not in _ENCODER_CACHE:
+            import torch
+            from sentence_transformers import CrossEncoder
 
-    def __init__(self, model_name: Optional[str] = None, encoder: Any = None):
-        self.model_name = model_name or settings.reranker_model
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            _ENCODER_CACHE[model_name] = CrossEncoder(model_name, device=device)
+        return _ENCODER_CACHE[model_name]
+
+
+class CrossEncoderReranker:
+    """Lazy-loading Cross-Encoder reranker with injectable encoder and Settings config."""
+
+    def __init__(
+        self,
+        model_name: Optional[str] = None,
+        encoder: Any = None,
+        *,
+        config: Optional[Settings] = None,
+    ):
+        self.config = config if config is not None else settings
+        self.model_name = model_name or self.config.reranker_model
         self._encoder = encoder
+        self._lock = threading.Lock()
 
     def _get_encoder(self):
         if self._encoder is not None:
             return self._encoder
-        with _ENCODER_CACHE_LOCK:
-            if self.model_name not in _ENCODER_CACHE:
-                import torch
-                from sentence_transformers import CrossEncoder
-
-                device = "cuda" if torch.cuda.is_available() else "cpu"
-                _ENCODER_CACHE[self.model_name] = CrossEncoder(self.model_name, device=device)
-            self._encoder = _ENCODER_CACHE[self.model_name]
-        return self._encoder
+        with self._lock:
+            if self._encoder is None:
+                self._encoder = _default_reranker_encoder(self.model_name)
+            return self._encoder
 
     def _resolve_max_chars(self, encoder: Any) -> int:
-        """Derive safe character cap from tokenizer.model_max_length (3 chars/token) or settings.rerank_max_chars."""
-        fallback = max(1, int(settings.rerank_max_chars))
+        """Derive safe character cap from tokenizer.model_max_length (3 chars/token) or config.rerank_max_chars."""
+        fallback = max(1, int(self.config.rerank_max_chars))
         tokenizer = getattr(encoder, "tokenizer", None)
         model_max_len = getattr(tokenizer, "model_max_length", None) if tokenizer is not None else None
         if (
@@ -57,8 +71,8 @@ class CrossEncoderReranker:
         """Score and sort candidates. With `strict_floor=True`, returns [] when all are below `min_score`."""
         if not candidates:
             return []
-        limit = max(1, int(settings.rerank_top_k if top_k is None else top_k))
-        floor = settings.rerank_min_score if min_score is None else min_score
+        limit = max(1, int(self.config.rerank_top_k if top_k is None else top_k))
+        floor = self.config.rerank_min_score if min_score is None else min_score
 
         encoder = self._get_encoder()
         max_chars = self._resolve_max_chars(encoder)

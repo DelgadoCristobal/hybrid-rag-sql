@@ -15,6 +15,8 @@ class DocumentStore(Protocol):
 
     def get_index_meta(self) -> Dict[str, str]: ...
 
+    def set_index_meta(self, values: Mapping[str, str]) -> Dict[str, str]: ...
+
     def validate_index_meta(
         self,
         *,

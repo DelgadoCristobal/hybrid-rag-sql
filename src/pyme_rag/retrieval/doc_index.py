@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
 
 from pyme_rag.access import AccessContext
-from pyme_rag.config import settings
+from pyme_rag.config import Settings, settings
 from pyme_rag.ingestion.doc_loader import (
     Chunk,
     discover_documents_in_dir,
@@ -71,26 +71,72 @@ def _normalize_rows(matrix: np.ndarray) -> np.ndarray:
     return normalize_rows_f32(matrix)
 
 
+_CONFIDENCE_STOPWORDS = frozenset(
+    {
+        "what", "when", "where", "which", "who", "whom", "whose", "why", "how",
+        "does", "did", "done", "have", "has", "had", "will", "would", "could", "should",
+        "that", "this", "these", "those", "with", "from", "into", "about", "there", "their",
+        "been", "being", "were", "your", "ours", "they", "them", "then", "than", "also",
+        "para", "como", "cual", "cuales", "donde", "cuando", "quien", "quienes", "sobre",
+        "entre", "este", "esta", "estos", "estas", "esos", "esas", "pero", "porque", "tiene",
+    }
+)
+
+
+def compute_hybrid_confidence(
+    item: Mapping[str, Any],
+    *,
+    query: str = "",
+    rrf_k: int = 60,
+    bm25_k: float = 4.0,
+) -> float:
+    """Calibrated [0, 1] confidence combining RRF agreement with dense cosine, BM25, and lexical coverage."""
+    rrf_score = float(item.get("score", 0.0))
+    max_rrf = 2.0 / (max(1, int(rrf_k)) + 1)
+    rrf_norm = min(1.0, max(0.0, rrf_score / max_rrf)) if max_rrf > 0 else 0.0
+    dense_pos = max(0.0, float(item.get("dense_score", 0.0)))
+    bm25_raw = max(0.0, float(item.get("bm25_score", 0.0)))
+    bm25_norm = (bm25_raw / (bm25_raw + bm25_k)) if bm25_raw > 0.0 else 0.0
+
+    lexical_norm = 0.0
+    if query and item.get("text"):
+        q_terms = {
+            t for t in tokenize_for_bm25(query) if len(t) >= 4 and t not in _CONFIDENCE_STOPWORDS
+        }
+        if q_terms:
+            d_terms = set(tokenize_for_bm25(str(item["text"])))
+            lexical_norm = 0.7 * (len(q_terms & d_terms) / len(q_terms))
+
+    return round(rrf_norm * max(dense_pos, bm25_norm, lexical_norm), 6)
+
+
 def reciprocal_rank_fusion(
     ranked_lists: Sequence[List[Dict[str, Any]]],
     *,
     rrf_k: int = 60,
     top_k: int = 10,
+    query: str = "",
 ) -> List[Dict[str, Any]]:
     """Fuse multiple ranked candidate lists by rank without needing comparable score scales."""
     scores: Dict[str, float] = {}
     items: Dict[str, Dict[str, Any]] = {}
+    method_scores: Dict[str, Dict[str, float]] = {}
     for ranked in ranked_lists:
         for rank, item in enumerate(ranked, start=1):
             cid = item["chunk_id"]
             scores[cid] = scores.get(cid, 0.0) + 1.0 / (rrf_k + rank)
             if cid not in items:
                 items[cid] = dict(item)
+            method = item.get("retrieval_method")
+            if method in {"dense", "bm25"} and "score" in item:
+                method_scores.setdefault(cid, {})[f"{method}_score"] = float(item["score"])
     ordered = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)[: max(1, top_k)]
     result: List[Dict[str, Any]] = []
     for cid, score in ordered:
         entry = dict(items[cid])
+        entry.update(method_scores.get(cid, {}))
         entry["score"] = round(score, 6)
+        entry["confidence"] = compute_hybrid_confidence(entry, query=query, rrf_k=rrf_k)
         entry["retrieval_method"] = "hybrid_rrf"
         result.append(entry)
     return result
@@ -107,10 +153,12 @@ class HybridDocIndex:
         *,
         document_store: Optional[DocumentStore] = None,
         vector_store: Optional[VectorStore] = None,
+        config: Optional[Settings] = None,
     ):
-        self.db_path = Path(db_path) if db_path else settings.docs_db_path
+        self.config = config if config is not None else settings
+        self.db_path = Path(db_path) if db_path else self.config.docs_db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.embedding_model = embedding_model or settings.embedding_model
+        self.embedding_model = embedding_model or self.config.embedding_model
         self._encoder = encoder
         self._lock = threading.RLock()
         self._owns_vector_store = vector_store is None
@@ -155,9 +203,12 @@ class HybridDocIndex:
         return self._vector_store
 
     def _get_encoder(self):
-        if self._encoder is None:
-            self._encoder = _default_encoder(self.embedding_model)
-        return self._encoder
+        if self._encoder is not None:
+            return self._encoder
+        with self._lock:
+            if self._encoder is None:
+                self._encoder = _default_encoder(self.embedding_model)
+            return self._encoder
 
     def _encode(self, texts: List[str]) -> np.ndarray:
         raw = self._get_encoder().encode(texts, convert_to_numpy=True)
@@ -377,7 +428,7 @@ class HybridDocIndex:
     ) -> IngestReport:
         """Incrementally ingest a directory of documents with SHA-256 skip, ACL-only updates, and optional pruning."""
         report = IngestReport()
-        eff_max_chars = settings.chunk_max_chars if max_chars is None else int(max_chars)
+        eff_max_chars = self.config.chunk_max_chars if max_chars is None else int(max_chars)
         scoped_override: Optional[str] = None
         if tenant_id is not None:
             scoped_override = str(tenant_id).strip()
@@ -506,12 +557,13 @@ class HybridDocIndex:
     def search_dense(
         self,
         query: str,
-        top_k: int = 10,
+        top_k: Optional[int] = None,
         *,
         access: Optional[AccessContext] = None,
         query_vector: Optional[np.ndarray] = None,
     ) -> List[Dict[str, Any]]:
-        if top_k <= 0:
+        eff_top_k = self.config.dense_top_k if top_k is None else int(top_k)
+        if eff_top_k <= 0:
             return []
         if query_vector is None and (not query or not query.strip()):
             return []
@@ -533,7 +585,7 @@ class HybridDocIndex:
             allowed_ids, allowed_slots = self._doc_store.eligible_vector_slots(ctx)
             if len(allowed_slots) == 0:
                 return []
-            winners = self._vector_store.search(q_vec, allowed_slots, allowed_ids, top_k=top_k)
+            winners = self._vector_store.search(q_vec, allowed_slots, allowed_ids, top_k=eff_top_k)
             if not winners:
                 return []
             records = self._doc_store.fetch_chunks_by_ids([row_id for row_id, _ in winners])
@@ -549,39 +601,44 @@ class HybridDocIndex:
     def search_bm25(
         self,
         query: str,
-        top_k: int = 10,
+        top_k: Optional[int] = None,
         k1: float = 1.5,
         b: float = 0.75,
         *,
         access: Optional[AccessContext] = None,
     ) -> List[Dict[str, Any]]:
         del k1, b  # Retained for API compatibility; SQLite FTS5 computes BM25 natively.
-        if not query or not query.strip() or top_k <= 0:
+        eff_top_k = self.config.bm25_top_k if top_k is None else int(top_k)
+        if not query or not query.strip() or eff_top_k <= 0:
             return []
         ctx = access if access is not None else AccessContext.default()
         if not ctx.roles:
             return []
         with self._lock:
-            return self._doc_store.search_fts(query, access=ctx, top_k=top_k)
+            return self._doc_store.search_fts(query, access=ctx, top_k=eff_top_k)
 
     def search_hybrid(
         self,
         query: str,
         *,
-        dense_top_k: int = 10,
-        bm25_top_k: int = 10,
-        rrf_k: int = 60,
-        top_k: int = 10,
+        dense_top_k: Optional[int] = None,
+        bm25_top_k: Optional[int] = None,
+        rrf_k: Optional[int] = None,
+        top_k: Optional[int] = None,
         access: Optional[AccessContext] = None,
         query_vector: Optional[np.ndarray] = None,
     ) -> List[Dict[str, Any]]:
+        eff_dense = self.config.dense_top_k if dense_top_k is None else int(dense_top_k)
+        eff_bm25 = self.config.bm25_top_k if bm25_top_k is None else int(bm25_top_k)
+        eff_rrf_k = self.config.rrf_k if rrf_k is None else int(rrf_k)
+        eff_top_k = self.config.rrf_top_k if top_k is None else int(top_k)
         ctx = access if access is not None else AccessContext.default()
-        if not ctx.roles or top_k <= 0:
+        if not ctx.roles or eff_top_k <= 0:
             return []
         with self._lock:
-            dense_hits = self.search_dense(query, top_k=dense_top_k, access=ctx, query_vector=query_vector)
-            bm25_hits = self.search_bm25(query, top_k=bm25_top_k, access=ctx)
-            return reciprocal_rank_fusion([dense_hits, bm25_hits], rrf_k=rrf_k, top_k=top_k)
+            dense_hits = self.search_dense(query, top_k=eff_dense, access=ctx, query_vector=query_vector)
+            bm25_hits = self.search_bm25(query, top_k=eff_bm25, access=ctx)
+            return reciprocal_rank_fusion([dense_hits, bm25_hits], rrf_k=eff_rrf_k, top_k=eff_top_k, query=query)
 
     def delete_by_doc_ids(self, doc_ids: Sequence[str], *, tenant_id: Optional[str] = None) -> int:
         """Delete chunks matching `doc_ids`, optionally scoped to a single `tenant_id`."""
@@ -631,6 +688,7 @@ class HybridDocIndex:
 __all__ = [
     "HybridDocIndex",
     "IngestReport",
+    "compute_hybrid_confidence",
     "reciprocal_rank_fusion",
     "tokenize_for_bm25",
 ]

@@ -350,6 +350,25 @@ def select_relevant_tables(
     return [tbl for _, tbl in scored[:cap]]
 
 
+def get_table_columns(
+    db_path: Path,
+    *,
+    allowed_tables: Optional[Collection[str]] = None,
+) -> Dict[str, List[str]]:
+    """Return `{table_name: [col_name, ...]}` from cached schema metadata, respecting `allowed_tables`."""
+    path = Path(db_path)
+    if not path.exists():
+        return {}
+    meta = _get_cached_schema_metadata(path)
+    if not meta:
+        return {}
+    tables = list(meta.keys())
+    if allowed_tables is not None:
+        allowed_lower = {str(t).strip().lower() for t in allowed_tables}
+        tables = [t for t in tables if t.lower() in allowed_lower]
+    return {t: [c[0] for c in meta[t]["columns"]] for t in tables}
+
+
 def get_schema_summary(
     db_path: Path,
     *,

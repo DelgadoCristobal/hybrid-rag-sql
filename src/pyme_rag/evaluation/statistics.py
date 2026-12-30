@@ -1,19 +1,22 @@
-"""Paired non-parametric statistics (Wilcoxon signed-rank, Kerby r, Holm-Bonferroni, bootstrap CI)."""
-from typing import Any, Dict, List
+"""Paired non-parametric statistics (exact McNemar, Wilcoxon, Kerby r, Holm-Bonferroni, cluster bootstrap CI)."""
+from typing import Any, Dict, Hashable, List, Optional, Sequence, Tuple
 import numpy as np
 import scipy.stats as stats
 
+ZERO_TOL: float = 1e-9
 
-def rank_biserial_kerby(deltas: np.ndarray) -> float:
-    """Matched-pairs rank-biserial r (Kerby): (W+ - W-) / (W+ + W-) over non-zero |delta|."""
+
+def rank_biserial_kerby(deltas: np.ndarray, *, zero_tol: float = ZERO_TOL) -> float:
+    """Matched-pairs rank-biserial r (Kerby): (W+ - W-) / (W+ + W-) over |delta| > zero_tol."""
     d = np.asarray(deltas, dtype=float)
-    d = d[d != 0]
+    d = d[np.abs(d) > zero_tol]
     if d.size == 0:
         return 0.0
     ranks = stats.rankdata(np.abs(d))
-    w_pos = float(ranks[d > 0].sum())
-    w_neg = float(ranks[d < 0].sum())
-    return (w_pos - w_neg) / (w_pos + w_neg)
+    w_pos = float(ranks[d > zero_tol].sum())
+    w_neg = float(ranks[d < -zero_tol].sum())
+    denom = w_pos + w_neg
+    return (w_pos - w_neg) / denom if denom > 0.0 else 0.0
 
 
 def holm_adjust(p_values: List[float]) -> List[float]:
@@ -28,64 +31,177 @@ def holm_adjust(p_values: List[float]) -> List[float]:
     return adjusted
 
 
+def _is_binary_values(c: np.ndarray, t: np.ndarray, *, zero_tol: float = ZERO_TOL) -> bool:
+    c_bin = np.all((np.abs(c) <= zero_tol) | (np.abs(c - 1.0) <= zero_tol))
+    t_bin = np.all((np.abs(t) <= zero_tol) | (np.abs(t - 1.0) <= zero_tol))
+    return bool(c_bin and t_bin)
+
+
+def _is_binary_metric_name(metric: str) -> bool:
+    m = (metric or "").lower()
+    return any(tok in m for tok in ("recall", "hit", "exact", "accuracy", "match"))
+
+
+def _bootstrap_ci(
+    deltas: np.ndarray,
+    *,
+    groups: Optional[Sequence[Hashable]],
+    alpha: float,
+    bootstrap_resamples: int,
+    seed: int,
+) -> Tuple[Tuple[float, float], str, Optional[int]]:
+    rng = np.random.default_rng(seed)
+    n = len(deltas)
+
+    if groups is None:
+        boot = rng.choice(deltas, size=(bootstrap_resamples, n), replace=True).mean(axis=1)
+        ci_lo, ci_hi = np.percentile(boot, [100 * alpha / 2, 100 * (1 - alpha / 2)])
+        return (round(float(ci_lo), 4), round(float(ci_hi), 4)), "observation", None
+
+    cluster_map: Dict[Hashable, List[float]] = {}
+    for g, d in zip(groups, deltas):
+        cluster_map.setdefault(g, []).append(float(d))
+
+    cluster_sums = np.asarray([sum(vals) for vals in cluster_map.values()], dtype=float)
+    cluster_sizes = np.asarray([len(vals) for vals in cluster_map.values()], dtype=float)
+    n_clusters = int(len(cluster_sums))
+
+    idx = rng.integers(0, n_clusters, size=(bootstrap_resamples, n_clusters))
+    boot = cluster_sums[idx].sum(axis=1) / cluster_sizes[idx].sum(axis=1)
+    ci_lo, ci_hi = np.percentile(boot, [100 * alpha / 2, 100 * (1 - alpha / 2)])
+    return (round(float(ci_lo), 4), round(float(ci_hi), 4)), "cluster", n_clusters
+
+
 def compare_paired(
-    control: List[float],
-    treatment: List[float],
+    control: Sequence[float],
+    treatment: Sequence[float],
     metric: str,
     *,
     alpha: float = 0.05,
     bootstrap_resamples: int = 5000,
     seed: int = 42,
+    metric_type: str = "auto",
+    groups: Optional[Sequence[Hashable]] = None,
 ) -> Dict[str, Any]:
-    """Two-sided Wilcoxon test, Kerby effect size, and bootstrap 95% CI of mean delta."""
+    """Paired statistical comparison using exact McNemar (binary) or Wilcoxon + Kerby r (continuous) with bootstrap CI."""
     if len(control) != len(treatment):
         raise ValueError("control and treatment must have equal length.")
+    if groups is not None and len(groups) != len(control):
+        raise ValueError("groups must have the same length as control and treatment.")
+    if metric_type not in {"auto", "binary", "continuous"}:
+        raise ValueError(f"Unsupported metric_type {metric_type!r}; expected 'auto', 'binary', or 'continuous'.")
+
     c = np.asarray(control, dtype=float)
     t = np.asarray(treatment, dtype=float)
     mask = np.isfinite(c) & np.isfinite(t)
     c, t = c[mask], t[mask]
+    filtered_groups: Optional[List[Hashable]] = (
+        [g for g, keep in zip(groups, mask) if keep] if groups is not None else None
+    )
+
     deltas = t - c
     n = len(deltas)
-    if n < 3:
-        return {"metric": metric, "n": n, "error": "Sample size too small (n < 3)"}
 
-    mean_delta = float(np.mean(deltas))
-    if int(np.sum(np.abs(deltas) > 1e-9)) == 0:
-        return {
+    is_bin_vals = _is_binary_values(c, t, zero_tol=ZERO_TOL) if n > 0 else False
+    if metric_type == "binary":
+        if n > 0 and not is_bin_vals:
+            raise ValueError(f"Binary metric {metric!r} received non-binary values.")
+        use_mcnemar = True
+    elif metric_type == "continuous":
+        use_mcnemar = False
+    else:
+        use_mcnemar = is_bin_vals and _is_binary_metric_name(metric)
+
+    test_name = "mcnemar_exact" if use_mcnemar else "wilcoxon"
+    boot_unit = "cluster" if filtered_groups is not None else "observation"
+
+    if n < 3:
+        err_out: Dict[str, Any] = {
             "metric": metric,
             "n": n,
-            "mean_control": round(float(np.mean(c)), 4),
-            "mean_treatment": round(float(np.mean(t)), 4),
+            "test": test_name,
+            "bootstrap_unit": boot_unit,
+            "error": "Sample size too small (n < 3)",
+        }
+        if filtered_groups is not None:
+            err_out["n_clusters"] = len(set(filtered_groups))
+        return err_out
+
+    mean_control = round(float(np.mean(c)), 4)
+    mean_treatment = round(float(np.mean(t)), 4)
+    mean_delta = float(np.mean(deltas))
+
+    if int(np.sum(np.abs(deltas) > ZERO_TOL)) == 0:
+        zero_out: Dict[str, Any] = {
+            "metric": metric,
+            "n": n,
+            "test": test_name,
+            "bootstrap_unit": boot_unit,
+            "mean_control": mean_control,
+            "mean_treatment": mean_treatment,
             "mean_delta": 0.0,
             "p_value": 1.0,
             "effect_size_r": 0.0,
             "ci_95": (0.0, 0.0),
             "significant": False,
         }
+        if use_mcnemar:
+            zero_out["discordant_b"] = 0
+            zero_out["discordant_c"] = 0
+        if filtered_groups is not None:
+            zero_out["n_clusters"] = len(set(filtered_groups))
+        return zero_out
 
-    w_res = stats.wilcoxon(t, c, alternative="two-sided", zero_method="wilcox")
-    p_val = float(w_res.pvalue)
-    boot = np.random.default_rng(seed).choice(deltas, size=(bootstrap_resamples, n), replace=True).mean(axis=1)
-    ci_lo, ci_hi = np.percentile(boot, [100 * alpha / 2, 100 * (1 - alpha / 2)])
-    return {
+    if use_mcnemar:
+        b = int(np.sum((t > 0.5) & (c <= 0.5)))
+        c_disc = int(np.sum((t <= 0.5) & (c > 0.5)))
+        n_disc = b + c_disc
+        p_val = float(stats.binomtest(k=b, n=n_disc, p=0.5, alternative="two-sided").pvalue) if n_disc > 0 else 1.0
+        effect_r = (b - c_disc) / n_disc if n_disc > 0 else 0.0
+    else:
+        b = 0
+        c_disc = 0
+        w_res = stats.wilcoxon(t, c, alternative="two-sided", zero_method="wilcox")
+        p_val = float(w_res.pvalue)
+        effect_r = rank_biserial_kerby(deltas, zero_tol=ZERO_TOL)
+
+    ci_95, boot_unit, n_clusters = _bootstrap_ci(
+        deltas,
+        groups=filtered_groups,
+        alpha=alpha,
+        bootstrap_resamples=bootstrap_resamples,
+        seed=seed,
+    )
+
+    out: Dict[str, Any] = {
         "metric": metric,
         "n": n,
-        "mean_control": round(float(np.mean(c)), 4),
-        "mean_treatment": round(float(np.mean(t)), 4),
+        "test": test_name,
+        "bootstrap_unit": boot_unit,
+        "mean_control": mean_control,
+        "mean_treatment": mean_treatment,
         "mean_delta": round(mean_delta, 4),
         "p_value": round(p_val, 6),
-        "effect_size_r": round(rank_biserial_kerby(deltas), 4),
-        "ci_95": (round(float(ci_lo), 4), round(float(ci_hi), 4)),
+        "effect_size_r": round(effect_r, 4),
+        "ci_95": ci_95,
         "significant": bool(p_val < alpha),
     }
+    if use_mcnemar:
+        out["discordant_b"] = b
+        out["discordant_c"] = c_disc
+    if n_clusters is not None:
+        out["n_clusters"] = n_clusters
+    return out
 
 
-def apply_holm(results: List[Dict[str, Any]], alpha: float = 0.05) -> List[Dict[str, Any]]:
-    valid = [r for r in results if "p_value" in r]
-    if not valid:
-        return results
-    adjusted = holm_adjust([r["p_value"] for r in valid])
-    for r, adj in zip(valid, adjusted):
-        r["p_value_holm"] = round(adj, 6)
-        r["significant"] = bool(adj < alpha)
-    return results
+def apply_holm(results: Sequence[Dict[str, Any]], alpha: float = 0.05) -> List[Dict[str, Any]]:
+    """Apply Holm-Bonferroni correction without mutating input dicts; returns a new list of dicts."""
+    copied = [dict(r) for r in results]
+    valid_indices = [idx for idx, r in enumerate(copied) if "p_value" in r]
+    if not valid_indices:
+        return copied
+    adjusted = holm_adjust([float(copied[idx]["p_value"]) for idx in valid_indices])
+    for idx, adj in zip(valid_indices, adjusted):
+        copied[idx]["p_value_holm"] = round(adj, 6)
+        copied[idx]["significant"] = bool(adj < alpha)
+    return copied

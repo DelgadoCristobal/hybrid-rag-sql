@@ -1,21 +1,125 @@
 """Offline enterprise retrieval benchmark loader using galileo-ai/ragbench (zero LLM API calls)."""
 from collections import defaultdict
+from contextlib import closing
 import hashlib
-from pathlib import Path
+import json
+from pathlib import Path, PurePosixPath
+import random
 import re
-import statistics
+import sqlite3
 import tempfile
 import time
-from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-from pyme_rag.config import settings
-from pyme_rag.evaluation.benchmark import compute_retrieval_metrics
-from pyme_rag.evaluation.statistics import apply_holm, compare_paired
+from pyme_rag.config import Settings, settings
+from pyme_rag.evaluation.benchmark import (
+    build_paired_retrieval_tests,
+    build_reproducibility_metadata,
+    compute_abstention_metrics,
+    compute_latency_percentiles,
+    compute_retrieval_metrics,
+)
 from pyme_rag.ingestion.doc_loader import Chunk, chunk_markdown_sections
-from pyme_rag.retrieval.doc_index import HybridDocIndex
+from pyme_rag.retrieval.doc_index import HybridDocIndex, compute_hybrid_confidence
 from pyme_rag.retrieval.reranker import CrossEncoderReranker
+from pyme_rag.retrieval.sqlite_store import INDEX_SCHEMA_VERSION
 
 _LEADING_DIGITS_RE = re.compile(r"^(\d+)")
+RAGBENCH_CACHE_SCHEMA_VERSION = INDEX_SCHEMA_VERSION
+
+
+def ragbench_cache_key(
+    subset: str,
+    split: str,
+    embedding_model: str,
+    chunk_max_chars: int,
+    schema_version: str = RAGBENCH_CACHE_SCHEMA_VERSION,
+) -> str:
+    """Compute a deterministic SHA-256 cache key over all corpus/index-defining parameters."""
+    payload = json.dumps(
+        [
+            str(subset).strip().lower(),
+            str(split).strip().lower(),
+            str(embedding_model).strip(),
+            int(chunk_max_chars),
+            str(schema_version).strip(),
+        ],
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def default_ragbench_db_path(
+    subset: str,
+    split: str,
+    *,
+    config: Optional[Settings] = None,
+    schema_version: str = RAGBENCH_CACHE_SCHEMA_VERSION,
+) -> Path:
+    """Build the default cache-keyed SQLite DB path for a RAGBench subset/split/config."""
+    cfg = config if config is not None else settings
+    key = ragbench_cache_key(
+        subset=subset,
+        split=split,
+        embedding_model=cfg.embedding_model,
+        chunk_max_chars=cfg.chunk_max_chars,
+        schema_version=schema_version,
+    )
+    return cfg.storage_dir / f"ragbench_{subset.lower()}_{split.lower()}_{key}.db"
+
+
+def _compute_corpus_fingerprint(chunks: Sequence[Chunk]) -> str:
+    """Compute a deterministic SHA-256 fingerprint over sorted chunk identities and content."""
+    hasher = hashlib.sha256()
+    for ch in sorted(chunks, key=lambda c: (c.doc_id, c.chunk_index, c.chunk_id)):
+        hasher.update(f"{ch.doc_id}\0{ch.chunk_id}\0".encode("utf-8"))
+        hasher.update(ch.text.encode("utf-8"))
+        hasher.update(b"\x1e")
+    return hasher.hexdigest()
+
+
+def _wipe_index_files(db_path: Path) -> None:
+    """Remove a SQLite DB along with its WAL/SHM and memmap vector sidecar files."""
+    base = Path(db_path)
+    candidates = [
+        base,
+        base.parent / f"{base.name}-wal",
+        base.parent / f"{base.name}-shm",
+        base.parent / f"{base.stem}.vectors.f16",
+        base.parent / f"{base.stem}.vectors.meta.json",
+    ]
+    for path in candidates:
+        if path.exists():
+            path.unlink()
+
+
+def _is_ragbench_cache_compatible(
+    db_path: Path,
+    expected_meta: Dict[str, str],
+    expected_chunk_count: int,
+) -> bool:
+    """Verify via `index_meta`, chunk count, and vector sidecars that cached RAGBench DB is valid."""
+    base = Path(db_path)
+    vec_file = base.parent / f"{base.stem}.vectors.f16"
+    meta_file = base.parent / f"{base.stem}.vectors.meta.json"
+    if not (base.exists() and vec_file.exists() and meta_file.exists()):
+        return False
+
+    try:
+        with closing(sqlite3.connect(base, timeout=5.0)) as conn:
+            with closing(conn.execute("SELECT key, value FROM index_meta")) as cur:
+                stored_meta = {str(k): str(v) for k, v in cur.fetchall()}
+            with closing(conn.execute("SELECT COUNT(*) FROM chunks")) as cur:
+                stored_count = int(cur.fetchone()[0])
+    except sqlite3.Error:
+        return False
+
+    if stored_count != int(expected_chunk_count):
+        return False
+    for k, expected_val in expected_meta.items():
+        if stored_meta.get(k) != str(expected_val):
+            return False
+    return True
 
 
 def extract_gold_doc_indices(sentence_keys: Iterable[str]) -> List[int]:
@@ -29,13 +133,35 @@ def extract_gold_doc_indices(sentence_keys: Iterable[str]) -> List[int]:
 
 
 def any_gold_rank(expected_docs: Iterable[str], hits: List[Dict[str, Any]]) -> Optional[int]:
-    """Earliest 1-based rank matching any gold doc_id in `expected_docs`, or None if absent."""
-    targets = {str(d).lower().replace(".md", "").strip() for d in expected_docs if d}
-    if not targets:
+    """Earliest 1-based rank matching any gold doc_id in `expected_docs` with multi-extension normalization."""
+    exact_targets: Set[str] = set()
+    stem_targets: Set[str] = set()
+    no_ext_targets: Set[str] = set()
+
+    for raw_doc in expected_docs or ():
+        t = str(raw_doc or "").replace("\\", "/").strip().lower()
+        if not t:
+            continue
+        exact_targets.add(t)
+        tp = PurePosixPath(t)
+        if not tp.suffix:
+            no_ext_targets.add(t)
+            if "/" not in t:
+                stem_targets.add(t)
+
+    if not exact_targets:
         return None
+
     for rank, item in enumerate(hits, start=1):
-        cid = str(item.get("doc_id") or item.get("filename") or "").lower().replace(".md", "").strip()
-        if cid in targets:
+        cid = str(item.get("doc_id") or item.get("filename") or "").replace("\\", "/").strip().lower()
+        if not cid:
+            continue
+        if cid in exact_targets:
+            return rank
+        cp = PurePosixPath(cid)
+        if cp.with_suffix("").as_posix() in no_ext_targets:
+            return rank
+        if cp.stem in stem_targets:
             return rank
     return None
 
@@ -46,8 +172,9 @@ def build_ragbench_retrieval_set(
     subset: str = "techqa",
     max_questions: Optional[int] = 100,
     max_chars: Optional[int] = None,
+    seed: int = 42,
 ) -> Tuple[List[Chunk], List[Dict[str, Any]], int]:
-    """Deduplicate documents & questions from RAGBench rows into chunks + gold-annotated queries."""
+    """Deduplicate documents & questions from RAGBench rows and deterministically shuffle before slicing."""
     chunk_limit = settings.chunk_max_chars if max_chars is None else max_chars
     doc_hash_to_id: Dict[str, str] = {}
     all_chunks: List[Chunk] = []
@@ -94,6 +221,8 @@ def build_ragbench_retrieval_set(
         }
 
     questions = list(questions_by_norm.values())
+    if len(questions) > 1:
+        random.Random(seed).shuffle(questions)
     if max_questions is not None and max_questions > 0:
         questions = questions[:max_questions]
     return all_chunks, questions, len(doc_hash_to_id)
@@ -103,12 +232,21 @@ def load_ragbench_retrieval_set(
     subset: str = "techqa",
     split: str = "test",
     max_questions: Optional[int] = 100,
+    *,
+    max_chars: Optional[int] = None,
+    seed: int = 42,
 ) -> Tuple[List[Chunk], List[Dict[str, Any]], int]:
     """Download a RAGBench subset split from Hugging Face and build the deduplicated corpus + queries."""
     import datasets
 
     ds = datasets.load_dataset("galileo-ai/ragbench", subset, split=split)
-    return build_ragbench_retrieval_set(ds, subset=subset, max_questions=max_questions)
+    return build_ragbench_retrieval_set(
+        ds,
+        subset=subset,
+        max_questions=max_questions,
+        max_chars=max_chars,
+        seed=seed,
+    )
 
 
 def pack_sentences_into_chunks(
@@ -180,16 +318,17 @@ def any_gold_chunk_rank(
 
 
 def _select_within_doc_rows(
-    rows: Iterable[Dict[str, Any]], max_questions: int
+    rows: Iterable[Dict[str, Any]],
+    max_questions: int,
+    *,
+    seed: int = 42,
 ) -> Dict[str, Dict[str, Any]]:
-    """Group up to `max_questions` deduplicated (contract, question) items by contract hash."""
+    """Collect deduplicated (contract, question) items, deterministically shuffle, slice, and group by doc_hash."""
     seen_pairs: Set[Tuple[str, str]] = set()
-    grouped: Dict[str, Dict[str, Any]] = {}
-    selected = 0
+    doc_sents_by_hash: Dict[str, Any] = {}
+    items: List[Dict[str, Any]] = []
 
     for row in rows:
-        if max_questions > 0 and selected >= max_questions:
-            break
         q_text = str(row.get("question") or "").strip()
         doc_sents_list = row.get("documents_sentences") or []
         rel_keys = {str(k).strip() for k in (row.get("all_relevant_sentence_keys") or []) if str(k).strip()}
@@ -211,10 +350,19 @@ def _select_within_doc_rows(
             continue
         seen_pairs.add(pair_key)
 
-        entry = grouped.setdefault(doc_hash, {"doc_sents": doc_sents, "queries": []})
-        entry["queries"].append({"question": q_text, "gold_keys": valid_gold})
-        selected += 1
+        doc_sents_by_hash.setdefault(doc_hash, doc_sents)
+        items.append({"doc_hash": doc_hash, "question": q_text, "gold_keys": valid_gold})
 
+    if len(items) > 1:
+        random.Random(seed).shuffle(items)
+    if max_questions is not None and max_questions > 0:
+        items = items[:max_questions]
+
+    grouped: Dict[str, Dict[str, Any]] = {}
+    for item in items:
+        dh = item["doc_hash"]
+        entry = grouped.setdefault(dh, {"doc_sents": doc_sents_by_hash[dh], "queries": []})
+        entry["queries"].append({"question": item["question"], "gold_keys": item["gold_keys"]})
     return grouped
 
 
@@ -225,23 +373,38 @@ def run_within_doc_retrieval_benchmark(
     reranker: Optional[CrossEncoderReranker] = None,
     rows: Optional[Iterable[Dict[str, Any]]] = None,
     encoder: Any = None,
+    *,
+    config: Optional[Settings] = None,
+    seed: int = 42,
 ) -> Dict[str, Any]:
-    """Evaluate clause-level retrieval within each long document (e.g. CUAD legal contracts)."""
+    """Evaluate clause-level retrieval within each long document using cluster bootstrap grouped by doc_hash."""
+    cfg = config if config is not None else settings
     if rows is None:
         import datasets
 
         rows = datasets.load_dataset("galileo-ai/ragbench", subset, split=split)
 
-    grouped = _select_within_doc_rows(rows, max_questions=max_questions)
+    grouped = _select_within_doc_rows(rows, max_questions=max_questions, seed=seed)
     if encoder is None:
         from sentence_transformers import SentenceTransformer
 
-        encoder = SentenceTransformer(settings.embedding_model)
-    reranker = reranker or CrossEncoderReranker()
+        encoder = SentenceTransformer(cfg.embedding_model)
+    reranker = reranker or CrossEncoderReranker(config=cfg)
 
-    strategy_names = ("dense", "bm25", "hybrid_rrf", "hybrid_reranked")
+    strategy_names = (
+        "dense",
+        "bm25",
+        "hybrid_rrf",
+        "hybrid_rrf_floor",
+        "hybrid_reranked",
+        "hybrid_reranked_floor",
+    )
+    floor_strategies = {"hybrid_rrf_floor", "hybrid_reranked_floor"}
+
     ranks_by_strat: Dict[str, List[Optional[int]]] = defaultdict(list)
     lats_by_strat: Dict[str, List[float]] = defaultdict(list)
+    abstained_by_strat: Dict[str, List[bool]] = defaultdict(list)
+    query_doc_hashes: List[str] = []
     total_chunks = 0
     warmed_up = False
 
@@ -250,23 +413,61 @@ def run_within_doc_retrieval_benchmark(
         for doc_hash, bundle in grouped.items():
             doc_id = f"{subset}_{doc_hash}"
             chunks, chunk_keys = pack_sentences_into_chunks(
-                bundle["doc_sents"], doc_id=doc_id, max_chars=settings.chunk_max_chars
+                bundle["doc_sents"], doc_id=doc_id, max_chars=cfg.chunk_max_chars
             )
             if not chunks:
                 continue
             total_chunks += len(chunks)
-            with HybridDocIndex(db_path=tmp_root / f"{doc_id}.db", encoder=encoder) as idx:
+            with HybridDocIndex(db_path=tmp_root / f"{doc_id}.db", encoder=encoder, config=cfg) as idx:
                 idx.index_chunks(chunks)
 
                 strategies: Dict[str, Callable[[str], List[Dict[str, Any]]]] = {
-                    "dense": lambda q, _i=idx: _i.search_dense(q, top_k=5),
-                    "bm25": lambda q, _i=idx: _i.search_bm25(q, top_k=5),
-                    "hybrid_rrf": lambda q, _i=idx: _i.search_hybrid(q, dense_top_k=15, bm25_top_k=15, top_k=5),
+                    "dense": lambda q, _i=idx: _i.search_dense(q, top_k=cfg.dense_top_k),
+                    "bm25": lambda q, _i=idx: _i.search_bm25(q, top_k=cfg.bm25_top_k),
+                    "hybrid_rrf": lambda q, _i=idx: _i.search_hybrid(
+                        q,
+                        dense_top_k=cfg.dense_top_k,
+                        bm25_top_k=cfg.bm25_top_k,
+                        rrf_k=cfg.rrf_k,
+                        top_k=cfg.rrf_top_k,
+                    ),
+                    "hybrid_rrf_floor": lambda q, _i=idx: [
+                        c
+                        for c in _i.search_hybrid(
+                            q,
+                            dense_top_k=cfg.dense_top_k,
+                            bm25_top_k=cfg.bm25_top_k,
+                            rrf_k=cfg.rrf_k,
+                            top_k=cfg.rrf_top_k,
+                        )
+                        if float(c.get("confidence", compute_hybrid_confidence(c, rrf_k=cfg.rrf_k)))
+                        >= cfg.abstention_min_score
+                    ][: cfg.rerank_top_k],
                     "hybrid_reranked": lambda q, _i=idx: reranker.rerank(
                         q,
-                        _i.search_hybrid(q, dense_top_k=15, bm25_top_k=15, top_k=20),
-                        top_k=5,
+                        _i.search_hybrid(
+                            q,
+                            dense_top_k=cfg.dense_top_k,
+                            bm25_top_k=cfg.bm25_top_k,
+                            rrf_k=cfg.rrf_k,
+                            top_k=cfg.rrf_top_k,
+                        ),
+                        top_k=cfg.rerank_top_k,
+                        min_score=cfg.rerank_min_score,
                         strict_floor=False,
+                    ),
+                    "hybrid_reranked_floor": lambda q, _i=idx: reranker.rerank(
+                        q,
+                        _i.search_hybrid(
+                            q,
+                            dense_top_k=cfg.dense_top_k,
+                            bm25_top_k=cfg.bm25_top_k,
+                            rrf_k=cfg.rrf_k,
+                            top_k=cfg.rrf_top_k,
+                        ),
+                        top_k=cfg.rerank_top_k,
+                        min_score=cfg.rerank_min_score,
+                        strict_floor=True,
                     ),
                 }
 
@@ -279,10 +480,12 @@ def run_within_doc_retrieval_benchmark(
                 for item in bundle["queries"]:
                     q = item["question"]
                     gold = item["gold_keys"]
+                    query_doc_hashes.append(doc_hash)
                     for name in strategy_names:
                         t0 = time.perf_counter()
                         hits = strategies[name](q)
                         lats_by_strat[name].append((time.perf_counter() - t0) * 1000.0)
+                        abstained_by_strat[name].append(len(hits) == 0)
                         ranks_by_strat[name].append(any_gold_chunk_rank(gold, hits, chunk_keys))
 
     per_strategy: Dict[str, Dict[str, Any]] = {}
@@ -291,22 +494,17 @@ def run_within_doc_retrieval_benchmark(
     raw_r5: Dict[str, List[float]] = {}
     for name in strategy_names:
         ranks = ranks_by_strat[name]
-        metrics = compute_retrieval_metrics(ranks)
-        lats = lats_by_strat[name]
-        metrics["median_latency_ms"] = round(statistics.median(lats), 2) if lats else 0.0
+        metrics: Dict[str, Any] = compute_retrieval_metrics(ranks)
+        metrics.update(compute_latency_percentiles(lats_by_strat[name]))
+        if name in floor_strategies:
+            metrics.update(compute_abstention_metrics(abstained_by_strat[name], []))
         per_strategy[name] = metrics
         raw_rr[name] = [(1.0 / r) if r is not None else 0.0 for r in ranks]
         raw_r1[name] = [1.0 if (r is not None and r <= 1) else 0.0 for r in ranks]
         raw_r5[name] = [1.0 if (r is not None and r <= 5) else 0.0 for r in ranks]
 
-    stats_tests = apply_holm(
-        [
-            compare_paired(raw_rr["dense"], raw_rr["hybrid_reranked"], "mrr_dense_vs_hybrid_ce"),
-            compare_paired(raw_r1["dense"], raw_r1["hybrid_reranked"], "recall1_dense_vs_hybrid_ce"),
-            compare_paired(raw_r5["dense"], raw_r5["hybrid_reranked"], "recall5_dense_vs_hybrid_ce"),
-            compare_paired(raw_rr["bm25"], raw_rr["hybrid_reranked"], "mrr_bm25_vs_hybrid_ce"),
-            compare_paired(raw_rr["dense"], raw_rr["hybrid_rrf"], "mrr_dense_vs_hybrid_rrf"),
-        ]
+    stats_tests = build_paired_retrieval_tests(
+        raw_rr, raw_r1, raw_r5, groups=query_doc_hashes, seed=seed
     )
 
     n_questions = len(ranks_by_strat["dense"])
@@ -315,6 +513,11 @@ def run_within_doc_retrieval_benchmark(
         "n_docs": len(grouped),
         "n_chunks": total_chunks,
         "n_questions": n_questions,
+        "metadata": build_reproducibility_metadata(
+            config=cfg,
+            seed=seed,
+            extra={"subset": subset, "split": split, "bootstrap_unit": "cluster"},
+        ),
         "strategies": per_strategy,
         "paired_tests": stats_tests,
     }
@@ -326,36 +529,134 @@ def run_ragbench_retrieval_benchmark(
     max_questions: int = 100,
     db_path: Optional[Path] = None,
     reranker: Optional[CrossEncoderReranker] = None,
+    *,
+    config: Optional[Settings] = None,
+    seed: int = 42,
+    rebuild_index: bool = False,
+    rows: Optional[Iterable[Dict[str, Any]]] = None,
+    encoder: Any = None,
 ) -> Dict[str, Any]:
-    """Index the corpus locally and evaluate Dense, BM25, Hybrid RRF, and Hybrid + CE."""
+    """Index the RAGBench corpus with deterministic cache keying/invalidation and evaluate all strategies."""
+    cfg = config if config is not None else settings
     if subset.lower() == "cuad":
         return run_within_doc_retrieval_benchmark(
-            subset=subset, split=split, max_questions=max_questions, reranker=reranker
+            subset=subset,
+            split=split,
+            max_questions=max_questions,
+            reranker=reranker,
+            rows=rows,
+            encoder=encoder,
+            config=cfg,
+            seed=seed,
         )
-    chunks, questions, n_docs = load_ragbench_retrieval_set(subset=subset, split=split, max_questions=max_questions)
-    target_db = Path(db_path) if db_path else (settings.storage_dir / f"ragbench_{subset}.db")
-    reranker = reranker or CrossEncoderReranker()
+
+    if rows is not None:
+        chunks, questions, n_docs = build_ragbench_retrieval_set(
+            rows,
+            subset=subset,
+            max_questions=max_questions,
+            max_chars=cfg.chunk_max_chars,
+            seed=seed,
+        )
+    else:
+        chunks, questions, n_docs = load_ragbench_retrieval_set(
+            subset=subset,
+            split=split,
+            max_questions=max_questions,
+            max_chars=cfg.chunk_max_chars,
+            seed=seed,
+        )
+
+    cache_key = ragbench_cache_key(
+        subset=subset,
+        split=split,
+        embedding_model=cfg.embedding_model,
+        chunk_max_chars=cfg.chunk_max_chars,
+        schema_version=RAGBENCH_CACHE_SCHEMA_VERSION,
+    )
+    target_db = (
+        Path(db_path)
+        if db_path is not None
+        else default_ragbench_db_path(subset=subset, split=split, config=cfg)
+    )
+    corpus_sha = _compute_corpus_fingerprint(chunks)
+    expected_meta = {
+        "embedding_model": cfg.embedding_model,
+        "ragbench_cache_key": cache_key,
+        "ragbench_subset": subset.lower(),
+        "ragbench_split": split.lower(),
+        "chunk_max_chars": str(cfg.chunk_max_chars),
+        "schema_version": RAGBENCH_CACHE_SCHEMA_VERSION,
+        "ragbench_corpus_sha256": corpus_sha,
+    }
+
+    cache_hit = (not rebuild_index) and _is_ragbench_cache_compatible(target_db, expected_meta, len(chunks))
+    if not cache_hit:
+        _wipe_index_files(target_db)
+
+    reranker = reranker or CrossEncoderReranker(config=cfg)
 
     per_strategy: Dict[str, Dict[str, Any]] = {}
     raw_rr: Dict[str, List[float]] = {}
     raw_r1: Dict[str, List[float]] = {}
     raw_r5: Dict[str, List[float]] = {}
 
-    with HybridDocIndex(db_path=target_db) as doc_index:
-        if doc_index.count() != len(chunks):
+    with HybridDocIndex(db_path=target_db, encoder=encoder, config=cfg) as doc_index:
+        if not cache_hit:
             doc_index.index_chunks(chunks)
+            doc_index.document_store.set_index_meta(expected_meta)
+            doc_index.optimize()
 
         strategies: Dict[str, Callable[[str], List[Dict[str, Any]]]] = {
-            "dense": lambda q: doc_index.search_dense(q, top_k=5),
-            "bm25": lambda q: doc_index.search_bm25(q, top_k=5),
-            "hybrid_rrf": lambda q: doc_index.search_hybrid(q, dense_top_k=15, bm25_top_k=15, top_k=5),
+            "dense": lambda q: doc_index.search_dense(q, top_k=cfg.dense_top_k),
+            "bm25": lambda q: doc_index.search_bm25(q, top_k=cfg.bm25_top_k),
+            "hybrid_rrf": lambda q: doc_index.search_hybrid(
+                q,
+                dense_top_k=cfg.dense_top_k,
+                bm25_top_k=cfg.bm25_top_k,
+                rrf_k=cfg.rrf_k,
+                top_k=cfg.rrf_top_k,
+            ),
+            "hybrid_rrf_floor": lambda q: [
+                c
+                for c in doc_index.search_hybrid(
+                    q,
+                    dense_top_k=cfg.dense_top_k,
+                    bm25_top_k=cfg.bm25_top_k,
+                    rrf_k=cfg.rrf_k,
+                    top_k=cfg.rrf_top_k,
+                )
+                if float(c.get("confidence", compute_hybrid_confidence(c, rrf_k=cfg.rrf_k)))
+                >= cfg.abstention_min_score
+            ][: cfg.rerank_top_k],
             "hybrid_reranked": lambda q: reranker.rerank(
                 q,
-                doc_index.search_hybrid(q, dense_top_k=15, bm25_top_k=15, top_k=20),
-                top_k=5,
+                doc_index.search_hybrid(
+                    q,
+                    dense_top_k=cfg.dense_top_k,
+                    bm25_top_k=cfg.bm25_top_k,
+                    rrf_k=cfg.rrf_k,
+                    top_k=cfg.rrf_top_k,
+                ),
+                top_k=cfg.rerank_top_k,
+                min_score=cfg.rerank_min_score,
                 strict_floor=False,
             ),
+            "hybrid_reranked_floor": lambda q: reranker.rerank(
+                q,
+                doc_index.search_hybrid(
+                    q,
+                    dense_top_k=cfg.dense_top_k,
+                    bm25_top_k=cfg.bm25_top_k,
+                    rrf_k=cfg.rrf_k,
+                    top_k=cfg.rrf_top_k,
+                ),
+                top_k=cfg.rerank_top_k,
+                min_score=cfg.rerank_min_score,
+                strict_floor=True,
+            ),
         }
+        floor_strategies = {"hybrid_rrf_floor", "hybrid_reranked_floor"}
 
         if questions:
             for fn in strategies.values():
@@ -364,33 +665,38 @@ def run_ragbench_retrieval_benchmark(
         for name, fn in strategies.items():
             ranks: List[Optional[int]] = []
             latencies: List[float] = []
+            abstained: List[bool] = []
             for item in questions:
                 t0 = time.perf_counter()
                 hits = fn(item["question"])
                 latencies.append((time.perf_counter() - t0) * 1000.0)
+                abstained.append(len(hits) == 0)
                 ranks.append(any_gold_rank(item["expected_docs"], hits))
 
-            metrics = compute_retrieval_metrics(ranks)
-            metrics["median_latency_ms"] = round(statistics.median(latencies), 2) if latencies else 0.0
+            metrics: Dict[str, Any] = compute_retrieval_metrics(ranks)
+            metrics.update(compute_latency_percentiles(latencies))
+            if name in floor_strategies:
+                metrics.update(compute_abstention_metrics(abstained, []))
             per_strategy[name] = metrics
             raw_rr[name] = [(1.0 / r) if r is not None else 0.0 for r in ranks]
             raw_r1[name] = [1.0 if (r is not None and r <= 1) else 0.0 for r in ranks]
             raw_r5[name] = [1.0 if (r is not None and r <= 5) else 0.0 for r in ranks]
 
-    stats_tests = apply_holm(
-        [
-            compare_paired(raw_rr["dense"], raw_rr["hybrid_reranked"], "mrr_dense_vs_hybrid_ce"),
-            compare_paired(raw_r1["dense"], raw_r1["hybrid_reranked"], "recall1_dense_vs_hybrid_ce"),
-            compare_paired(raw_r5["dense"], raw_r5["hybrid_reranked"], "recall5_dense_vs_hybrid_ce"),
-            compare_paired(raw_rr["bm25"], raw_rr["hybrid_reranked"], "mrr_bm25_vs_hybrid_ce"),
-        ]
-    )
+    stats_tests = build_paired_retrieval_tests(raw_rr, raw_r1, raw_r5, seed=seed)
 
     return {
         "dataset": f"galileo-ai/ragbench ({subset}/{split})",
         "n_docs": n_docs,
         "n_chunks": len(chunks),
         "n_questions": len(questions),
+        "cache_key": cache_key,
+        "cache_hit": cache_hit,
+        "db_path": str(target_db),
+        "metadata": build_reproducibility_metadata(
+            config=cfg,
+            seed=seed,
+            extra={"subset": subset, "split": split, "cache_key": cache_key},
+        ),
         "strategies": per_strategy,
         "paired_tests": stats_tests,
     }

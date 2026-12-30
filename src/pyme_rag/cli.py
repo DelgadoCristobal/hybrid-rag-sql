@@ -176,7 +176,15 @@ def eval_retrieval(
     # Also verify SQL reference queries cleanly against tables.db if present.
     if list_tables(settings.tables_db_path):
         sql_checks = verify_sql_references(questions, settings.tables_db_path)
-        console.print(f"[green]Verified {len(sql_checks)} reference SQL queries in read-only mode.[/green]")
+        failed = [c for c in sql_checks if not c["passed"]]
+        if failed:
+            for item in failed:
+                console.print(f"[bold red]SQL REF FAIL[/bold red] {item['id']}: {item['error']}")
+            raise typer.Exit(code=1)
+        console.print(
+            f"[green]Verified {len(sql_checks)}/{len(sql_checks)} reference SQL queries "
+            f"(all matched expected_answer).[/green]"
+        )
 
 
 @app.command("eval-ragbench")
@@ -184,13 +192,25 @@ def eval_ragbench(
     subset: str = typer.Option("techqa", "--subset", help="RAGBench subset (e.g. techqa, cuad, finqa)."),
     split: str = typer.Option("test", "--split", help="Dataset split."),
     samples: int = typer.Option(100, "--samples", "-n", help="Max unique questions to evaluate."),
+    seed: int = typer.Option(42, "--seed", help="Random seed for deterministic question shuffling."),
+    rebuild_index: bool = typer.Option(
+        False,
+        "--rebuild-index",
+        help="Force wipe and rebuild of the cached RAGBench index.",
+    ),
     output: Path = typer.Option(None, "--output", "-o", help="Output markdown path (defaults to reports/ragbench_<subset>.md)."),
 ) -> None:
     """Run the $0 offline retrieval benchmark on a real public enterprise dataset (RAGBench)."""
     if not _SUBSET_RE.fullmatch(subset):
         raise typer.BadParameter("Invalid subset name; must match ^[a-z0-9_-]+$.", param_hint="--subset")
     out_path = output or Path(f"reports/ragbench_{subset}.md")
-    report = run_ragbench_retrieval_benchmark(subset=subset, split=split, max_questions=samples)
+    report = run_ragbench_retrieval_benchmark(
+        subset=subset,
+        split=split,
+        max_questions=samples,
+        seed=seed,
+        rebuild_index=rebuild_index,
+    )
     md = format_retrieval_markdown(report)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(md, encoding="utf-8")

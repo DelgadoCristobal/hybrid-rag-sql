@@ -17,6 +17,7 @@ from pyme_rag.ingestion.doc_loader import Chunk
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+(?:[-_][a-z0-9]+)*", re.IGNORECASE)
 _SLOT_CACHE_MAX_ENTRIES = 16
+INDEX_SCHEMA_VERSION = "v2"
 
 
 def fold_diacritics(text: str) -> str:
@@ -413,6 +414,22 @@ class SQLiteDocumentStore:
             conn = self._get_conn()
             with closing(conn.execute("SELECT key, value FROM index_meta")) as cur:
                 return {str(k): str(v) for k, v in cur.fetchall()}
+
+    def set_index_meta(self, values: Mapping[str, str]) -> Dict[str, str]:
+        """Atomically upsert key/value metadata rows into `index_meta` and return updated metadata."""
+        items = [(str(k).strip(), str(v)) for k, v in values.items() if str(k).strip()]
+        with self._lock:
+            conn = self._get_conn()
+            if items:
+                with conn:
+                    conn.executemany(
+                        """
+                        INSERT INTO index_meta (key, value) VALUES (?, ?)
+                        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                        """,
+                        items,
+                    )
+            return self.get_index_meta()
 
     def validate_index_meta(
         self,
