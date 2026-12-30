@@ -13,6 +13,7 @@ from pyme_rag.llm import LLMClient
 
 _FENCE_RE = re.compile(r"^\s*```(?:sql)?\s*(.*?)\s*```\s*$", re.IGNORECASE | re.DOTALL)
 _PROGRESS_STEP_INTERVAL = 10_000
+_NON_RETRYABLE_SQL_MARKERS = ("interrupted", "locked", "busy", "readonly", "unable to open")
 
 _FORBIDDEN_KEYWORDS = frozenset(
     {
@@ -465,6 +466,9 @@ class SafeSQLEngine:
         try:
             return execute_readonly(self.db_path, sql, max_rows=limit, allowed_tables=effective_allowed)
         except sqlite3.OperationalError as first_err:
+            err_lower = str(first_err).lower()
+            if any(tok in err_lower for tok in _NON_RETRYABLE_SQL_MARKERS):
+                raise
             # One self-correction attempt only on SQLite operational (syntax/column) errors.
             repair_prompt = (
                 f"<schema>\n{schema}\n</schema>\n\n"

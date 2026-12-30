@@ -10,7 +10,7 @@ import numpy as np
 from pyme_rag.access import AccessContext, TableAccessPolicy
 from pyme_rag.config import Settings, settings
 from pyme_rag.ingestion.table_loader import get_table_columns, list_tables
-from pyme_rag.llm import LLMClient, redact_secrets
+from pyme_rag.llm import LLMClient, sanitize_error_text
 from pyme_rag.retrieval.doc_index import HybridDocIndex, compute_hybrid_confidence
 from pyme_rag.retrieval.reranker import CrossEncoderReranker
 from pyme_rag.retrieval.sql_engine import SafeSQLEngine
@@ -151,24 +151,28 @@ ABSTAIN_MESSAGE = (
     "I do not have enough information in the indexed documents or tables to answer this question reliably."
 )
 
-_CITATION_REF_RE = re.compile(r"\[(\d+)\](?!\()")
+_CITATION_REF_RE = re.compile(r"\[(\d+(?:\s*,\s*\d+)*)\](?!\()")
+_ALNUM_RE = re.compile(r"[0-9A-Za-zÀ-ÿ]")
 _ABSTAIN_PHRASE_RE = re.compile(
     r"(?:"
     r"do\s+not\s+have\s+enough\s+information|"
     r"don['’]t\s+have\s+enough\s+information|"
     r"not\s+enough\s+information|"
     r"does\s+not\s+have\s+enough\s+information|"
-    r"insufficient\s+(?:information|evidence)|"
+    r"(?:there\s+is|i\s+have|we\s+have)\s+insufficient\s+(?:information|evidence)\b|"
+    r"^insufficient\s+(?:information|evidence)\b|"
+    r"can['’]t\s+answer|"
     r"cannot\s+answer\s+(?:this\s+question|based\s+on|from\s+the)|"
-    r"unable\s+to\s+answer|"
+    r"(?:i\s+am|i['’]m|we\s+are)\s+unable\s+to\s+answer|"
+    r"^unable\s+to\s+answer\b|"
     r"no\s+information\s+available|"
     r"not\s+(?:found|mentioned)\s+in\s+the\s+indexed|"
-    r"evidence\s+does\s+not\s+(?:contain|answer|provide|specify|mention)|"
+    r"(?:evidence|documents?|tables?|context)\s+(?:do|does)\s+not\s+(?:contain|answer|provide|specify|mention)|"
     r"no\s+tengo\s+(?:suficiente\s+)?informacion|"
+    r"no\s+dispongo\s+de\s+(?:suficiente\s+)?informacion|"
     r"no\s+hay\s+informacion\s+suficiente|"
-    r"informacion\s+insuficiente|"
     r"no\s+hay\s+evidencia\s+suficiente|"
-    r"evidencia\s+insuficiente|"
+    r"^(?:informacion|evidencia)\s+insuficiente\b|"
     r"no\s+cuento\s+con\s+suficiente\s+informacion|"
     r"no\s+puedo\s+responder|"
     r"no\s+es\s+posible\s+responder|"
@@ -179,16 +183,22 @@ _ABSTAIN_PHRASE_RE = re.compile(
 
 
 def sanitize_citations(answer: str, num_citations: int) -> Tuple[str, List[int]]:
-    """Strip out-of-range [N] citation markers (valid range: 1 <= N <= num_citations)."""
+    """Strip out-of-range [N] and compound [N, M] citation markers (valid range: 1 <= N <= num_citations)."""
     max_idx = max(0, int(num_citations))
     removed: List[int] = []
 
     def _replace(match: re.Match[str]) -> str:
-        idx = int(match.group(1))
-        if 1 <= idx <= max_idx:
-            return match.group(0)
-        removed.append(idx)
-        return ""
+        kept: List[str] = []
+        for raw in match.group(1).split(","):
+            token = raw.strip()
+            if not token:
+                continue
+            idx = int(token)
+            if 1 <= idx <= max_idx:
+                kept.append(str(idx))
+            else:
+                removed.append(idx)
+        return f"[{', '.join(kept)}]" if kept else ""
 
     cleaned = _CITATION_REF_RE.sub(_replace, answer or "")
     if removed:
@@ -410,8 +420,9 @@ def _format_evidence(citations: List[Dict[str, Any]], sql_result: Optional[Dict[
         blocks.append(f"[{idx}] Source: {c['filename']} ({loc})\n{c['text']}")
     if sql_result:
         if sql_result.get("error"):
+            safe_err = sanitize_error_text(str(sql_result["error"]))
             blocks.append(
-                f"[SQL UNAVAILABLE] Tabular lookup failed ({sql_result['error']}); answering from documents only."
+                f"[SQL UNAVAILABLE] Tabular lookup failed ({safe_err}); answering from documents only."
             )
         elif sql_result.get("columns"):
             header = " | ".join(sql_result["columns"])
@@ -552,7 +563,7 @@ class PymeAssistant:
             try:
                 sql_result = self._query_sql(question, ctx)
             except Exception as exc:
-                safe_err = redact_secrets(str(exc))
+                safe_err = sanitize_error_text(str(exc))
                 logger.warning("SQL path failed: %s", safe_err)
                 sql_result = {
                     "sql": "",
@@ -568,7 +579,7 @@ class PymeAssistant:
             sql_result
             and not sql_result.get("error")
             and str(sql_result.get("sql") or "").strip()
-            and sql_result.get("columns") != ["unanswerable"]
+            and [str(c).lower() for c in (sql_result.get("columns") or [])] != ["unanswerable"]
         )
         include_sql_in_evidence = has_sql_evidence or bool(
             chosen == "both" and sql_result and sql_result.get("error")
@@ -602,7 +613,7 @@ class PymeAssistant:
                 removed_refs,
                 len(citations),
             )
-        if not answer.strip():
+        if not answer.strip() or not _ALNUM_RE.search(answer):
             return AssistantResponse(
                 question=question,
                 route=chosen,

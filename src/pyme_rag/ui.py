@@ -13,7 +13,7 @@ from pyme_rag.assistant import PymeAssistant
 from pyme_rag.config import settings
 from pyme_rag.ingestion.doc_loader import Chunk, SUPPORTED_DOC_EXTS, load_document, load_documents_from_dir
 from pyme_rag.ingestion.table_loader import SUPPORTED_TABLE_EXTS, list_tables, load_table_file, load_tables_from_dir
-from pyme_rag.llm import redact_secrets
+from pyme_rag.llm import sanitize_error_text
 from pyme_rag.retrieval.doc_index import HybridDocIndex
 
 logger = logging.getLogger(__name__)
@@ -21,11 +21,9 @@ logger = logging.getLogger(__name__)
 ALLOWED_UPLOAD_EXTS: Set[str] = set(SUPPORTED_DOC_EXTS | SUPPORTED_TABLE_EXTS)
 PROJECT_ROOT: Path = Path(__file__).resolve().parents[2]
 
-_EXTERNAL_MD_IMAGE_RE = re.compile(
-    r"!\[([^\]]*)\]\(\s*<?https?://[^)>\s]+>?(?:\s+[\"'][^\"']*[\"'])?\s*\)",
-    re.IGNORECASE,
-)
-_ABS_PATH_RE = re.compile(r"(?:[A-Za-z]:\\[^\s\"']+|(?:/[^\s\"']+){2,})")
+_HTML_IMG_RE = re.compile(r"<img\b[^>]*(?:>|$)", re.IGNORECASE)
+_REF_DEF_RE = re.compile(r"^([ \t]{0,3})\[([^\]]+)\]:[ \t]*(.*)$")
+_EXTERNAL_REF_DEST_RE = re.compile(r"^\s*<?(?:[a-z][a-z0-9+.-]*:|//)", re.IGNORECASE)
 
 
 def resolve_demo_data_dirs(project_root: Optional[Path] = None) -> Tuple[Path, Path]:
@@ -38,23 +36,111 @@ def resolve_demo_data_dirs(project_root: Optional[Path] = None) -> Tuple[Path, P
     return base / "docs", base / "tables"
 
 
+def _consume_balanced_parens(text: str, start: int) -> int:
+    """Return index immediately after the matching ')' starting at '(' (respects <...> and nested parens)."""
+    n = len(text)
+    i = start + 1
+    depth = 1
+    in_angle = False
+    while i < n and depth > 0:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if in_angle:
+            if ch == ">":
+                in_angle = False
+        else:
+            if ch == "<":
+                in_angle = True
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+        i += 1
+    return i if depth == 0 else -1
+
+
+def _image_placeholder(alt: str) -> str:
+    clean_alt = alt.strip()
+    return f"[external image removed: {clean_alt}]" if clean_alt else "[external image removed]"
+
+
 def sanitize_markdown(text: str) -> str:
-    """Neutralize external Markdown image tags (http/https) to prevent tracking or data exfiltration."""
+    """Neutralize all Markdown image forms (inline, reference, nested alt, angle/title) and HTML <img> tags."""
+    if not text:
+        return ""
+    cleaned = _HTML_IMG_RE.sub("[external image removed]", text)
 
-    def _replace(match: re.Match[str]) -> str:
-        alt = match.group(1).strip()
-        return f"[external image removed: {alt}]" if alt else "[external image removed]"
+    out: list[str] = []
+    removed_refs: set[str] = set()
+    n = len(cleaned)
+    i = 0
+    while i < n:
+        if cleaned[i] == "!" and i + 1 < n and cleaned[i + 1] == "[":
+            # Parse alt text allowing nested brackets like ![alt [1]](url).
+            j = i + 2
+            depth = 1
+            while j < n and depth > 0:
+                ch = cleaned[j]
+                if ch == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if ch == "[":
+                    depth += 1
+                elif ch == "]":
+                    depth -= 1
+                j += 1
+            if depth == 0:
+                alt = cleaned[i + 2 : j - 1]
+                # Case 1: Inline image ![alt](...)
+                if j < n and cleaned[j] == "(":
+                    end_paren = _consume_balanced_parens(cleaned, j)
+                    if end_paren != -1:
+                        out.append(_image_placeholder(alt))
+                        i = end_paren
+                        continue
+                # Case 2: Full or collapsed reference image ![alt][ref] / ![alt][]
+                if j < n and cleaned[j] == "[":
+                    end_ref = cleaned.find("]", j + 1)
+                    if end_ref != -1:
+                        ref_label = cleaned[j + 1 : end_ref].strip() or alt.strip()
+                        if ref_label:
+                            removed_refs.add(ref_label.lower())
+                        out.append(_image_placeholder(alt))
+                        i = end_ref + 1
+                        continue
+                # Case 3: Shortcut reference image ![ref]
+                if alt.strip():
+                    removed_refs.add(alt.strip().lower())
+                out.append(_image_placeholder(alt))
+                i = j
+                continue
+        out.append(cleaned[i])
+        i += 1
 
-    return _EXTERNAL_MD_IMAGE_RE.sub(_replace, text or "")
+    result = "".join(out)
+    # Remove reference definitions belonging to neutralized image labels or suspicious data/protocol-relative URIs.
+    if removed_refs or _EXTERNAL_REF_DEST_RE.search(result):
+        kept_lines: list[str] = []
+        for line in result.splitlines(keepends=True):
+            m = _REF_DEF_RE.match(line.rstrip("\r\n"))
+            if m:
+                label = m.group(2).strip().lower()
+                dest = m.group(3)
+                if label in removed_refs or re.match(r"^\s*<?(?:data:|//)", dest, re.IGNORECASE):
+                    continue
+            kept_lines.append(line)
+        result = "".join(kept_lines)
+    return result
 
 
 def _sanitize_ui_error(exc: Exception, fallback: str, *, expose_value_error: bool = False) -> str:
     """Return a user-safe error string with secrets and host paths stripped."""
     if expose_value_error and isinstance(exc, ValueError):
-        cleaned = redact_secrets(str(exc))
-        cleaned = _ABS_PATH_RE.sub("<path>", cleaned).strip()
+        cleaned = sanitize_error_text(str(exc)).strip()
         return cleaned or fallback
-    logger.warning("UI operation failed: %s", redact_secrets(str(exc)))
+    logger.warning("UI operation failed: %s", sanitize_error_text(str(exc)))
     return fallback
 
 
@@ -63,7 +149,7 @@ def _render_message(msg: Mapping[str, Any], st_module: Any = None) -> None:
     if st_module is None:
         import streamlit as st_module
 
-    content = msg.get("content", "")
+    content = str(msg.get("content", ""))
     if msg.get("role") == "assistant":
         st_module.markdown(sanitize_markdown(content))
     else:
@@ -74,15 +160,19 @@ def _render_message(msg: Mapping[str, Any], st_module: Any = None) -> None:
     if msg.get("citations"):
         with st_module.expander(f"Citations ({len(msg['citations'])})"):
             for idx, c in enumerate(msg["citations"], start=1):
-                loc = f"p.{c['page']}" if c.get("page") else (c.get("section") or "body")
-                st_module.markdown(
-                    f"**[{idx}] {c['filename']}** ({loc}) — score: `{c.get('rerank_score', c.get('score'))}`"
-                )
-                st_module.write(c["text"])
+                filename = sanitize_markdown(str(c.get("filename", "unknown")))
+                raw_loc = f"p.{c['page']}" if c.get("page") else (c.get("section") or "body")
+                loc = sanitize_markdown(str(raw_loc))
+                score = c.get("rerank_score", c.get("score"))
+                st_module.markdown(f"**[{idx}] {filename}** ({loc}) — score: `{score}`")
+                st_module.text(str(c.get("text", "")))
     sql_result = msg.get("sql_result")
     if sql_result:
         if sql_result.get("error"):
-            st_module.warning("Tabular lookup failed; answer is based on indexed documents only.")
+            if msg.get("citations"):
+                st_module.warning("Tabular lookup failed; answer is based on indexed documents only.")
+            else:
+                st_module.warning("Tabular lookup failed.")
         if sql_result.get("sql"):
             with st_module.expander("SQL Query & Result"):
                 st_module.code(sql_result["sql"], language="sql")
@@ -91,8 +181,10 @@ def _render_message(msg: Mapping[str, Any], st_module: Any = None) -> None:
                     st_module.caption(
                         f"Truncated: showing first {row_count} rows; ask for an aggregate or narrower filter."
                     )
-                if sql_result.get("rows"):
-                    st_module.dataframe(pd.DataFrame(sql_result["rows"], columns=sql_result["columns"]))
+                cols = sql_result.get("columns")
+                rows = sql_result.get("rows")
+                if rows and cols:
+                    st_module.dataframe(pd.DataFrame(rows, columns=cols))
                 elif not sql_result.get("error"):
                     st_module.caption("(0 rows returned)")
 

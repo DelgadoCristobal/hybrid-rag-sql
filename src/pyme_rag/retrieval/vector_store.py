@@ -23,6 +23,32 @@ def normalize_rows_f32(matrix: np.ndarray) -> np.ndarray:
     return arr / norms
 
 
+def _select_top_k_deterministic(
+    scores: np.ndarray,
+    ids: np.ndarray,
+    k: int,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Select exact top-k by (-score, id) using O(N) partitioning with deterministic boundary tie-breaking."""
+    n = int(scores.shape[0])
+    if n <= k:
+        return scores, ids
+    thresh = np.partition(scores, n - k)[n - k]
+    gt_mask = scores > thresh
+    gt_scores = scores[gt_mask]
+    gt_ids = ids[gt_mask]
+    rem = k - int(gt_scores.shape[0])
+    if rem <= 0:
+        return gt_scores, gt_ids
+    eq_mask = scores == thresh
+    eq_scores = scores[eq_mask]
+    eq_ids = ids[eq_mask]
+    if eq_ids.shape[0] > rem:
+        eq_order = np.argsort(eq_ids, kind="mergesort")[:rem]
+        eq_scores = eq_scores[eq_order]
+        eq_ids = eq_ids[eq_order]
+    return np.concatenate((gt_scores, eq_scores)), np.concatenate((gt_ids, eq_ids))
+
+
 class MemmapVectorStore:
     """Append-only disk-backed float16 vector store using NumPy memmap with Windows-safe handle lifecycle."""
 
@@ -268,13 +294,7 @@ class MemmapVectorStore:
                 np.copyto(block_view, raw_block)
                 scores = block_view @ q_arr
 
-                if m > k:
-                    part_idx = np.argpartition(-scores, k - 1)[:k]
-                    cand_scores = scores[part_idx]
-                    cand_ids = ids_slice[part_idx]
-                else:
-                    cand_scores = scores
-                    cand_ids = ids_slice
+                cand_scores, cand_ids = _select_top_k_deterministic(scores, ids_slice, k)
 
                 if best_scores is None:
                     best_scores = cand_scores
@@ -282,13 +302,7 @@ class MemmapVectorStore:
                 else:
                     merged_scores = np.concatenate((best_scores, cand_scores))
                     merged_ids = np.concatenate((best_ids, cand_ids))
-                    if merged_scores.shape[0] > k:
-                        keep = np.argpartition(-merged_scores, k - 1)[:k]
-                        best_scores = merged_scores[keep]
-                        best_ids = merged_ids[keep]
-                    else:
-                        best_scores = merged_scores
-                        best_ids = merged_ids
+                    best_scores, best_ids = _select_top_k_deterministic(merged_scores, merged_ids, k)
 
             if best_scores is None or best_ids is None:
                 return []

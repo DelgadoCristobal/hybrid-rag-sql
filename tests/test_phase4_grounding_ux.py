@@ -420,6 +420,9 @@ def test_med10_render_message_and_error_sanitization():
         def write(self, text):
             events.append(("write", text))
 
+        def text(self, text):
+            events.append(("text", text))
+
         def code(self, text, language=None):
             events.append(("code", (text, language)))
 
@@ -613,3 +616,338 @@ def test_low04_cli_smoke_tests(tmp_path, monkeypatch):
     captured_out["code"] = rb_res.exit_code
     assert rb_res.exit_code == 0, rb_res.output
     assert (tmp_path / "reports" / "ragbench_techqa.md").exists()
+
+
+# =============================================================================
+# Phase 4 Pre-Merge Blind Review Regression Tests (HIGH-1..2, MED-1..4, LOW-1..2)
+# =============================================================================
+
+
+def test_review_high1_sanitize_markdown_bypasses_and_citation_rendering():
+    payloads = [
+        "![t](//evil.test/p.png)",
+        "![t](<https://evil.test/a b.png>)",
+        "![t](https://evil.test/p.png (title))",
+        "![alt [1]](https://evil.test/p.png)",
+        "![t](data:image/png;base64,AAAA)",
+        "![t][ref]\n\n[ref]: https://evil.test/p.png",
+        "![ref][]\n\n[ref]: //evil.test/p.png",
+        "![ref]\n\n[ref]: data:image/svg+xml,<svg/>",
+        '<img src="https://evil.test/pixel.gif" onerror="alert(1)">',
+        "<IMG SRC=//evil.test/x.png",
+    ]
+    for raw in payloads:
+        sanitized = sanitize_markdown(raw)
+        assert "![" not in sanitized, f"Image syntax leaked in: {sanitized!r}"
+        assert "<img" not in sanitized.lower(), f"HTML img leaked in: {sanitized!r}"
+        assert "evil.test" not in sanitized, f"Exfil domain leaked in: {sanitized!r}"
+        assert "base64" not in sanitized, f"Data URI leaked in: {sanitized!r}"
+
+    # Regular links, citations, and plain text remain untouched.
+    benign = "Policy [1] and [1, 2]; see [docs](https://example.com/guide)."
+    assert sanitize_markdown(benign) == benign
+
+    # _render_message sanitizes citation header AND renders citation text with st.text (never raw st.write).
+    events: List[tuple[str, Any]] = []
+
+    class _SpySt:
+        def markdown(self, text):
+            events.append(("markdown", text))
+
+        def caption(self, text):
+            events.append(("caption", text))
+
+        def expander(self, label):
+            events.append(("expander", label))
+            return nullcontext()
+
+        def write(self, text):
+            events.append(("write", text))
+
+        def text(self, text):
+            events.append(("text", text))
+
+        def code(self, text, language=None):
+            events.append(("code", text))
+
+        def dataframe(self, df):
+            events.append(("dataframe", list(df.columns)))
+
+        def warning(self, text):
+            events.append(("warning", text))
+
+    _render_message(
+        {
+            "role": "assistant",
+            "content": "See citation [1].",
+            "citations": [
+                {
+                    "filename": "doc![x](https://evil.test/fn.png).md",
+                    "section": "![s](//evil.test/sec.png)",
+                    "text": "![body](https://evil.test/body.png)",
+                    "score": 0.9,
+                }
+            ],
+        },
+        st_module=_SpySt(),
+    )
+    assert not any(kind == "write" for kind, _ in events)
+    md_events = [val for kind, val in events if kind == "markdown"]
+    assert all("evil.test" not in m and "![" not in m for m in md_events)
+    assert any(kind == "text" and val == "![body](https://evil.test/body.png)" for kind, val in events)
+
+
+def test_review_high2_redact_secrets_formats_and_chained_cause():
+    samples = [
+        ('{"api_key": "jsonSecretVal99"}', "jsonSecretVal99"),
+        ("{'api_key': 'pyDictSecretVal88'}", "pyDictSecretVal88"),
+        ("https://user:SuperSecretPass@host:5432/db", "SuperSecretPass"),
+        ("token=bareTokSecret123", "bareTokSecret123"),
+        ("token: colonTokSecret456", "colonTokSecret456"),
+        ("auth_token=authTokSecret789", "authTokSecret789"),
+        ("x-api-key: xApiKeySecret111", "xApiKeySecret111"),
+        ("X-Goog-Api-Key: googKeySecret222", "googKeySecret222"),
+        ("gsk_groqSecretKey333444", "groqSecretKey333444"),
+    ]
+    for raw, leaked in samples:
+        red = redact_secrets(raw)
+        assert leaked not in red, f"Secret {leaked!r} leaked in {red!r}"
+        assert "[REDACTED]" in red
+
+    # Chained exception whose outer message is benign but __cause__ holds a secret.
+    def _raise_chained(**_kw):
+        try:
+            raise ValueError("Inner failure with gsk_hiddenCauseKey999")
+        except ValueError as inner:
+            raise RuntimeError("Outer wrapper failed") from inner
+
+    client = LLMClient(model="ollama/stub", max_retries=1)
+    client._litellm = SimpleNamespace(completion=_raise_chained)
+    with pytest.raises(RuntimeError) as exc_info:
+        client.complete("hello")
+    assert exc_info.value.__cause__ is None
+    assert exc_info.value.__suppress_context__ is True
+    assert "hiddenCauseKey999" not in str(exc_info.value)
+
+
+def test_review_med1_host_path_redacted_in_sql_error_and_evidence(tmp_path):
+    win_err = FileNotFoundError("Tables database not found: C:\\Users\\alice\\storage\\tables.db")
+    with HybridDocIndex(db_path=tmp_path / "docs.db", encoder=_HashEncoder()) as idx:
+        idx.index_chunks(
+            chunk_markdown_sections("# SLA\nGold SLA is 4 hours.", doc_id="sla.md", filename="sla.md")
+        )
+        llm = _CapturingLLM("Gold SLA is 4 hours [1].")
+        assistant = PymeAssistant(
+            doc_index=idx,
+            sql_engine=_FakeSQL(tmp_path / "missing.db", exc=win_err),
+            llm_client=llm,
+            config=Settings(use_reranker=False, abstention_min_score=0.0),
+        )
+        res = assistant.ask("Gold SLA?", mode="auto")
+        # Force both mode via explicit SQL error path check using _format_evidence too.
+        assert res.abstained is False
+
+    ev = _format_evidence(
+        [],
+        {"error": "Tables database not found: C:\\Users\\alice\\storage\\tables.db"},
+    )
+    assert "alice" not in ev
+    assert "tables.db" not in ev
+    assert "<path>" in ev
+
+    # Also verify ask() in both mode scrubs host path from sql_result["error"] AND prompt evidence.
+    csv_path = tmp_path / "invoices.csv"
+    pd.DataFrame([{"invoice_id": 1, "total_amount": 100.0}]).to_csv(csv_path, index=False)
+    tables_db = tmp_path / "tables.db"
+    load_table_file(csv_path, tables_db)
+    with HybridDocIndex(db_path=tmp_path / "docs2.db", encoder=_HashEncoder()) as idx2:
+        idx2.index_chunks(
+            chunk_markdown_sections("# Terms\nLate payment interest policy is 8%.", doc_id="t.md", filename="t.md")
+        )
+        llm2 = _CapturingLLM("Late payment interest policy is 8% [1].")
+        assistant2 = PymeAssistant(
+            doc_index=idx2,
+            sql_engine=_FakeSQL(tables_db, exc=win_err),
+            llm_client=llm2,
+            config=Settings(use_reranker=False, abstention_min_score=0.0),
+        )
+        res2 = assistant2.ask("Total invoices and what is the late payment interest policy?", mode="auto")
+    assert res2.route == "both"
+    assert res2.sql_result is not None
+    assert "alice" not in res2.sql_result["error"]
+    assert "<path>" in res2.sql_result["error"]
+    assert "alice" not in llm2.prompts[0]
+
+
+def test_review_med2_compound_citations_and_punctuation_only_abstains(tmp_path):
+    cleaned, removed = sanitize_citations("Facts [1, 9] and more [1, 2, 7]. Bad [8, 9].", num_citations=2)
+    assert removed == [9, 7, 8, 9]
+    assert "[1]" in cleaned and "[1, 2]" in cleaned
+    assert "[8" not in cleaned and "9]" not in cleaned and "7]" not in cleaned
+
+    # Answer that becomes punctuation-only (".") after stripping out-of-range citation must abstain.
+    with HybridDocIndex(db_path=tmp_path / "docs.db", encoder=_HashEncoder()) as idx:
+        idx.index_chunks(
+            chunk_markdown_sections("# SLA\nGold SLA is 4 hours.", doc_id="sla.md", filename="sla.md")
+        )
+        llm = _CapturingLLM("[9].")
+        assistant = PymeAssistant(
+            doc_index=idx,
+            sql_engine=_FakeSQL(tmp_path / "missing.db", result={}),
+            llm_client=llm,
+            config=Settings(use_reranker=False, abstention_min_score=0.0),
+        )
+        res = assistant.ask("Gold SLA hours?", mode="hybrid")
+    assert res.abstained is True
+    assert res.answer == ABSTAIN_MESSAGE
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        # Grounded policy answers that must NOT falsely abstain.
+        ("Claims with insufficient evidence are rejected within 5 days [1].", False),
+        ("If Tier 1 is unable to answer within 4h, escalate to Tier 2 [1].", False),
+        ("Las solicitudes con información insuficiente se rechazan en 48h [1].", False),
+        # New abstention phrasings that MUST abstain.
+        ("I can't answer that from the indexed files.", True),
+        ("The documents do not contain the requested policy.", True),
+        ("The tables do not mention sick leave balances.", True),
+        ("The context does not provide a 2028 target.", True),
+        ("No dispongo de suficiente información para responder.", True),
+    ],
+)
+def test_review_med3_detect_abstention_policy_fps_and_new_phrasings(text, expected):
+    assert detect_abstention(text) is expected
+
+
+def test_review_med4_partial_message_dicts_sql_only_warning_and_paths():
+    events: List[tuple[str, Any]] = []
+
+    class _FakeSt:
+        def markdown(self, text):
+            events.append(("markdown", text))
+
+        def caption(self, text):
+            events.append(("caption", text))
+
+        def expander(self, label):
+            events.append(("expander", label))
+            return nullcontext()
+
+        def text(self, text):
+            events.append(("text", text))
+
+        def code(self, text, language=None):
+            events.append(("code", text))
+
+        def dataframe(self, df):
+            events.append(("dataframe", list(df.columns)))
+
+        def warning(self, text):
+            events.append(("warning", text))
+
+    # Partial citation & sql_result dicts must not raise KeyError.
+    _render_message(
+        {
+            "role": "assistant",
+            "content": "Partial ok.",
+            "citations": [{}],
+            "sql_result": {"sql": "SELECT 1", "rows": [[1]]},
+        },
+        st_module=_FakeSt(),
+    )
+    assert any(kind == "markdown" and "unknown" in val for kind, val in events)
+
+    # SQL-only error warning must NOT claim answer is based on documents.
+    events.clear()
+    _render_message(
+        {
+            "role": "assistant",
+            "content": ABSTAIN_MESSAGE,
+            "citations": [],
+            "sql_result": {"sql": "", "error": "boom"},
+        },
+        st_module=_FakeSt(),
+    )
+    warnings = [val for kind, val in events if kind == "warning"]
+    assert warnings == ["Tabular lookup failed."]
+
+    # Path scrubbing covers forward-slash Windows single-segment, UNC, and spaces in path.
+    for path_str, leaked in [
+        ("Failed reading C:/secret.db", "secret.db"),
+        ("Cannot open \\\\fileserver\\hr\\salaries.xlsx", "salaries.xlsx"),
+        ("Missing C:\\Users\\Jane Doe\\secret.pdf", "Jane Doe"),
+    ]:
+        san = _sanitize_ui_error(ValueError(path_str), "Fallback", expose_value_error=True)
+        assert leaked not in san, f"Path {leaked!r} leaked in {san!r}"
+        assert "<path>" in san
+
+
+def test_review_low1_memmap_deterministic_tie_breaking_at_boundary(tmp_path):
+    vecs = np.array(
+        [
+            [1.0, 0.0, 0.0],
+            [0.8, 0.6, 0.0],
+            [0.8, 0.6, 0.0],
+            [0.8, 0.6, 0.0],
+            [0.0, 1.0, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    query = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    ids = np.array([10, 50, 40, 20, 30], dtype=np.int64)
+    slots = np.arange(5, dtype=np.int64)
+
+    with MemmapVectorStore(tmp_path / "tie.db") as store:
+        store.append_vectors(vecs)
+        got = store.search(query, slots, ids, top_k=2)
+        assert [row_id for row_id, _ in got] == [10, 20]
+
+    # Also verify across multiple small blocks.
+    with MemmapVectorStore(tmp_path / "tie_blk.db", block_size=2) as store_blk:
+        store_blk.append_vectors(vecs)
+        got_blk = store_blk.search(query, slots, ids, top_k=2)
+        assert [row_id for row_id, _ in got_blk] == [10, 20]
+
+
+def test_review_low2_sql_non_retryable_operational_errors_and_unanswerable_case(tmp_path):
+    csv_path = tmp_path / "sales.csv"
+    pd.DataFrame([{"sku": "NP-101", "qty": 4}]).to_csv(csv_path, index=False)
+    db_path = tmp_path / "tables.db"
+    load_table_file(csv_path, db_path)
+
+    for msg in ("interrupted", "database is locked", "database is busy", "attempt to write a readonly database"):
+        llm = _CapturingLLM(["SELECT COUNT(*) FROM sales", "SELECT 1"])
+        engine = SafeSQLEngine(db_path=db_path, llm_client=llm)
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(
+                "pyme_rag.retrieval.sql_engine.execute_readonly",
+                lambda *a, _m=msg, **kw: (_ for _ in ()).throw(sqlite3.OperationalError(_m)),
+            )
+            with pytest.raises(sqlite3.OperationalError):
+                engine.query("How many rows?")
+        assert llm.calls == 1, f"Expected 0 retries for OperationalError({msg!r}), got {llm.calls - 1}"
+
+    # Case-insensitive 'UNANSWERABLE' column check abstains with 0 LLM calls.
+    with HybridDocIndex(db_path=tmp_path / "docs.db", encoder=_HashEncoder()) as idx:
+        llm_u = _CapturingLLM("Should not run.")
+        assistant = PymeAssistant(
+            doc_index=idx,
+            sql_engine=_FakeSQL(
+                db_path,
+                result={
+                    "sql": "SELECT NULL AS UNANSWERABLE WHERE 0",
+                    "columns": ["UNANSWERABLE"],
+                    "rows": [],
+                    "row_count": 0,
+                    "truncated": False,
+                },
+            ),
+            llm_client=llm_u,
+            config=Settings(use_reranker=False),
+        )
+        res = assistant.ask("Unknown question?", mode="sql")
+    assert res.abstained is True
+    assert res.answer == ABSTAIN_MESSAGE
+    assert llm_u.calls == 0

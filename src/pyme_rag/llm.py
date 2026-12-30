@@ -14,21 +14,69 @@ _TRANSIENT_MARKERS = ("429", "503", "ratelimit", "resource_exhausted", "unavaila
 _SECRET_PATTERNS = (
     (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+"), "Bearer [REDACTED]"),
     (re.compile(r"\bsk-[A-Za-z0-9_-]{6,}"), "sk-[REDACTED]"),
+    (re.compile(r"\bgsk_[A-Za-z0-9_-]{6,}"), "gsk_[REDACTED]"),
     (re.compile(r"\bAIza[0-9A-Za-z_-]{6,}"), "AIza[REDACTED]"),
-    (re.compile(r"(?i)([?&](?:api_?key|key|token|access_token)=)[^&\s\"',;]+"), r"\1[REDACTED]"),
+    (re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://[^\s:/@?#]*:)[^\s/@?#]+(@)"), r"\1[REDACTED]\2"),
+    (re.compile(r"(?i)([?&](?:api_?key|key|token|access_?token|auth_?token)=)[^&\s\"',;}]+"), r"\1[REDACTED]"),
     (
-        re.compile(r"(?i)(\b(?:api_?key|access_token|secret|password)\s*[:=]\s*[\"']?|\bkey\s*=\s*[\"']?)[^&\s\"',;]+"),
+        re.compile(
+            r"(?i)\b((?:x-(?:[a-z0-9]+-)*)?(?:api-?key|auth-?token|access-?token))(\s*[:=]\s*[\"']?)[^\s\"',;}]+"
+        ),
+        r"\1\2[REDACTED]",
+    ),
+    (
+        re.compile(
+            r"(?i)([\"']?(?:api_?key|access_?token|auth_?token|token|secret|password)[\"']?\s*[:=]\s*[\"']?)[^&\s\"',;}]+"
+        ),
         r"\1[REDACTED]",
     ),
+    (re.compile(r"(?i)(\bkey\s*=\s*[\"']?)[^&\s\"',;}]+"), r"\1[REDACTED]"),
+)
+
+_ABS_PATH_RE = re.compile(
+    r"(?:"
+    r"\\\\[A-Za-z0-9._-]+\\(?:[^\\/\r\n\"'<>|*?]+\\)*(?:[^\s\"'<>|*?,;)]*[^\s\"'<>|*?,;).:])"
+    r"|[A-Za-z]:[\\/](?:[^\\/\r\n\"'<>|*?]+[\\/])*(?:[^\s\"'<>|*?,;)]*[^\s\"'<>|*?,;).:])"
+    r"|(?<![A-Za-z0-9_:/\\])/(?:[^\s\"'<>|*?,;)/]+/)+(?:[^\s\"'<>|*?,;)/]*[^\s\"'<>|*?,;)/.:])"
+    r")"
 )
 
 
 def redact_secrets(text: str) -> str:
-    """Redact common API keys, bearer tokens, and query-string credentials from text."""
+    """Redact common API keys, bearer tokens, URL credentials, headers, and dict/query secrets."""
     redacted = str(text or "")
     for pattern, replacement in _SECRET_PATTERNS:
         redacted = pattern.sub(replacement, redacted)
     return redacted
+
+
+def redact_paths(text: str) -> str:
+    """Scrub absolute Windows, UNC, and POSIX filesystem paths from error text."""
+    return _ABS_PATH_RE.sub("<path>", str(text or ""))
+
+
+def sanitize_error_text(text: str) -> str:
+    """Redact both credentials and absolute host filesystem paths from error text."""
+    return redact_paths(redact_secrets(text))
+
+
+def _chain_has_secret(exc: BaseException) -> bool:
+    """Return True if any message in the exception __cause__/__context__ chain contains a redactable secret."""
+    visited: set[int] = set()
+    stack: list[BaseException] = [exc]
+    while stack:
+        cur = stack.pop()
+        obj_id = id(cur)
+        if obj_id in visited:
+            continue
+        visited.add(obj_id)
+        msg = str(cur)
+        if redact_secrets(msg) != msg:
+            return True
+        for nxt in (cur.__cause__, cur.__context__):
+            if nxt is not None and id(nxt) not in visited:
+                stack.append(nxt)
+    return False
 
 
 class LLMClient:
@@ -88,7 +136,7 @@ class LLMClient:
                 safe_msg = redact_secrets(raw_msg)
                 is_transient = any(m in raw_msg.lower() for m in _TRANSIENT_MARKERS)
                 if not is_transient or attempt >= self.max_retries - 1:
-                    if safe_msg != raw_msg:
+                    if _chain_has_secret(exc):
                         raise RuntimeError(safe_msg) from None
                     raise
                 wait_s = 2.0 * (2 ** attempt) + random.uniform(0.2, 0.8)
