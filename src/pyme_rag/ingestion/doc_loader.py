@@ -14,7 +14,19 @@ from pyme_rag.ingestion.guards import _validate_file_guards
 logger = logging.getLogger(__name__)
 
 SUPPORTED_DOC_EXTS = {".md", ".markdown", ".txt", ".pdf", ".docx"}
-_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+_SENTENCE_BOUNDARY_RE = re.compile(r"([.!?]+)(\s+)")
+_MULTI_DOT_ABBREV_RE = re.compile(
+    r"(?:^|[^A-Za-zÀ-ÿ])(?:s\.l\.(?:u\.)?|s\.a\.(?:u\.)?|e\.g\.|i\.e\.|p\.\s*ej\.|u\.s\.|u\.k\.)$",
+    re.IGNORECASE,
+)
+_SINGLE_ABBREV_RE = re.compile(
+    r"(?:^|[^A-Za-zÀ-ÿ])(?:art|inc|ltd|dr|sr|sra|núm|num|ej|prof|etc|vs|no|vol|fig|cap|pág|pag)\.$",
+    re.IGNORECASE,
+)
+_P_EJ_PREFIX_RE = re.compile(r"(?:^|[^A-Za-zÀ-ÿ])p\.$", re.IGNORECASE)
+_EJ_AFTER_RE = re.compile(r"^ej\.", re.IGNORECASE)
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+_HEADING_RE = re.compile(r"^(#{1,4})\s+(.+?)\s*#*\s*$")
 _FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
 _ACL_MANIFEST_FILENAME = "acl_manifest.json"
 _KNOWN_FRONTMATTER_KEYS = frozenset({"tenant_id", "department", "acl_roles", "effective_from", "expires_at"})
@@ -190,27 +202,264 @@ def _resolve_manifest_meta(rel_posix: str, manifest: Dict[str, Dict[str, Any]]) 
     return merged
 
 
-def _pack_sentences(sentences: List[str], max_chars: int) -> List[str]:
-    packed: List[str] = []
-    cur = ""
-    for sent in sentences:
-        sent = sent.strip()
-        if not sent:
-            continue
-        candidate = f"{cur} {sent}".strip() if cur else sent
-        if len(candidate) <= max_chars:
-            cur = candidate
+def split_sentences(text: str) -> List[str]:
+    """Abbreviation- and decimal-safe sentence splitter for Spanish and English prose."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return []
+
+    sentences: List[str] = []
+    start = 0
+    for match in _SENTENCE_BOUNDARY_RE.finditer(cleaned):
+        punct = match.group(1)
+        end_punct = match.end(1)
+        next_start = match.end(2)
+
+        if punct == ".":
+            prefix = cleaned[start:end_punct]
+            after = cleaned[next_start:]
+            if _MULTI_DOT_ABBREV_RE.search(prefix):
+                continue
+            if _P_EJ_PREFIX_RE.search(prefix) and _EJ_AFTER_RE.match(after):
+                continue
+            if _SINGLE_ABBREV_RE.search(prefix):
+                continue
+
+        piece = cleaned[start:end_punct].strip()
+        if piece:
+            sentences.append(piece)
+        start = next_start
+
+    tail = cleaned[start:].strip()
+    if tail:
+        sentences.append(tail)
+    return sentences
+
+
+def _split_word_boundary(text: str, max_len: int) -> List[str]:
+    """Split oversized text on word boundaries, hard-slicing only when a single token exceeds `max_len`."""
+    limit = max(1, int(max_len))
+    parts: List[str] = []
+    remaining = (text or "").strip()
+    while remaining:
+        if len(remaining) <= limit:
+            parts.append(remaining)
+            break
+        cut = remaining.rfind(" ", 0, limit + 1)
+        if cut <= 0:
+            ws_positions = [m.start() for m in re.finditer(r"\s", remaining[: limit + 1])]
+            cut = ws_positions[-1] if ws_positions else -1
+        if cut > 0:
+            head = remaining[:cut].rstrip()
+            if head:
+                parts.append(head)
+            remaining = remaining[cut:].lstrip()
         else:
-            if cur:
-                packed.append(cur)
-            if len(sent) <= max_chars:
-                cur = sent
+            parts.append(remaining[:limit])
+            remaining = remaining[limit:].lstrip()
+    return parts
+
+
+def _tail_word_boundary(text: str, max_len: int) -> str:
+    """Return a suffix of `text` up to `max_len` characters starting on a word boundary."""
+    limit = max(0, int(max_len))
+    if limit <= 0 or not text:
+        return ""
+    if len(text) <= limit:
+        return text
+    window = text[-limit:]
+    # If the cut landed mid-word (character immediately before window is non-whitespace), advance to next space.
+    if text[len(text) - limit - 1 : len(text) - limit].strip():
+        first_ws = re.search(r"\s+", window)
+        if first_ws is None:
+            return ""
+        return window[first_ws.end() :].strip()
+    return window.strip()
+
+
+def _split_paragraphs_preserving_fences(body: str, *, is_markdown: bool) -> List[str]:
+    """Split body text into paragraphs on blank lines while keeping fenced code blocks intact."""
+    if not is_markdown:
+        return [p.strip() for p in re.split(r"\n\s*\n", body) if p.strip()]
+
+    paragraphs: List[str] = []
+    buf: List[str] = []
+    in_fence: Optional[Tuple[str, int]] = None
+
+    for line in body.splitlines():
+        if in_fence is None:
+            fence_m = _FENCE_OPEN_RE.match(line)
+            if fence_m:
+                token = fence_m.group(1)
+                in_fence = (token[0], len(token))
+                buf.append(line)
+                continue
+            if not line.strip():
+                if buf:
+                    joined = "\n".join(buf).strip()
+                    if joined:
+                        paragraphs.append(joined)
+                    buf = []
+                continue
+            buf.append(line)
+        else:
+            buf.append(line)
+            fchar, flen = in_fence
+            if re.match(rf"^ {{0,3}}{re.escape(fchar)}{{{flen},}}\s*$", line):
+                in_fence = None
+
+    if buf:
+        joined = "\n".join(buf).strip()
+        if joined:
+            paragraphs.append(joined)
+    return paragraphs
+
+
+def _parse_hierarchical_sections(text: str, *, is_markdown: bool) -> List[Tuple[str, str, int, str]]:
+    """Parse text into `(breadcrumb, leaf_section, leaf_level, body)` tuples tracking H1..H4 stack."""
+    if not text or not text.strip():
+        return []
+    if not is_markdown:
+        return [("", "", 0, text.strip())]
+
+    sections: List[Tuple[str, str, int, str]] = []
+    stack: Dict[int, str] = {}
+    cur_leaf = ""
+    cur_level = 0
+    cur_breadcrumb = ""
+    body_lines: List[str] = []
+    in_fence: Optional[Tuple[str, int]] = None
+
+    def _flush() -> None:
+        nonlocal body_lines
+        body = "\n".join(body_lines).strip()
+        body_lines = []
+        if body:
+            sections.append((cur_breadcrumb, cur_leaf, cur_level, body))
+
+    for line in text.splitlines():
+        if in_fence is None:
+            fence_m = _FENCE_OPEN_RE.match(line)
+            if fence_m:
+                token = fence_m.group(1)
+                in_fence = (token[0], len(token))
+                body_lines.append(line)
+                continue
+
+            heading_m = _HEADING_RE.match(line)
+            if heading_m:
+                _flush()
+                level = len(heading_m.group(1))
+                title = heading_m.group(2).strip()
+                for existing_lvl in [k for k in stack if k >= level]:
+                    del stack[existing_lvl]
+                stack[level] = title
+                cur_level = level
+                cur_leaf = title
+                cur_breadcrumb = " > ".join(stack[k] for k in sorted(stack))
+                continue
+
+            body_lines.append(line)
+        else:
+            body_lines.append(line)
+            fchar, flen = in_fence
+            if re.match(rf"^ {{0,3}}{re.escape(fchar)}{{{flen},}}\s*$", line):
+                in_fence = None
+
+    _flush()
+    return sections
+
+
+def _pack_units_with_overlap(
+    units: List[Tuple[str, str]],
+    body_budget: int,
+    overlap_ratio: float,
+) -> List[str]:
+    """Pack `(unit_text, sep_before)` items into chunks <= `body_budget` with sentence-level overlap."""
+    if not units:
+        return []
+    eff_ratio = max(0.0, min(float(overlap_ratio), 0.49))
+    overlap_budget = int(body_budget * eff_ratio)
+
+    pieces: List[str] = []
+    idx = 0
+    carry_prefix = ""
+    n = len(units)
+
+    while idx < n:
+        buf = carry_prefix
+        start_idx = idx
+        chunk_units: List[str] = []
+
+        while idx < n:
+            u_text, u_sep = units[idx]
+            if not buf:
+                cand = u_text
             else:
-                packed.extend(sent[i : i + max_chars] for i in range(0, len(sent), max_chars))
-                cur = ""
-    if cur:
-        packed.append(cur)
-    return packed
+                sep = u_sep if idx > start_idx else " "
+                cand = f"{buf}{sep}{u_text}"
+            if len(cand) <= body_budget:
+                buf = cand
+                chunk_units.append(u_text)
+                idx += 1
+            else:
+                break
+
+        # If carry_prefix prevented even the first new unit from fitting, drop carry_prefix and pack fresh.
+        if idx == start_idx:
+            buf = ""
+            chunk_units = []
+            while idx < n:
+                u_text, u_sep = units[idx]
+                cand = u_text if not buf else f"{buf}{u_sep}{u_text}"
+                if len(cand) <= body_budget:
+                    buf = cand
+                    chunk_units.append(u_text)
+                    idx += 1
+                else:
+                    break
+            if idx == start_idx:
+                # Defensive guard: single unit already bounded by body_budget, slice if ever exceeded.
+                buf = units[idx][0][:body_budget]
+                chunk_units = [buf]
+                idx += 1
+
+        pieces.append(buf)
+        if idx >= n or eff_ratio <= 0.0:
+            carry_prefix = ""
+            continue
+
+        # Build sentence-level overlap from the trailing units of this chunk.
+        next_unit_len = len(units[idx][0])
+        max_carry = body_budget - next_unit_len - 1
+        if max_carry <= 0:
+            carry_prefix = ""
+            continue
+
+        selected: List[str] = []
+        selected_len = 0
+        # Collect trailing complete units fitting within overlap_budget (and max_carry).
+        for prev_u in reversed(chunk_units):
+            add_len = len(prev_u) if not selected else len(prev_u) + 1
+            if selected_len + add_len <= min(overlap_budget, max_carry):
+                selected.append(prev_u)
+                selected_len += add_len
+            else:
+                break
+
+        if selected:
+            selected.reverse()
+            carry_prefix = " ".join(selected)
+        else:
+            # If the single trailing sentence is slightly larger than overlap_budget, keep it whole
+            # as sentence-level overlap when it stays well under half the chunk budget and leaves room.
+            last_u = chunk_units[-1]
+            if len(chunk_units) > 1 and len(last_u) <= min(max_carry, body_budget // 2):
+                carry_prefix = last_u
+            else:
+                carry_prefix = _tail_word_boundary(last_u, min(overlap_budget, max_carry))
+
+    return pieces
 
 
 def chunk_markdown_sections(
@@ -227,9 +476,12 @@ def chunk_markdown_sections(
     acl_roles: Sequence[str] = ("public",),
     effective_from: Optional[str] = None,
     expires_at: Optional[str] = None,
+    is_markdown: bool = True,
+    overlap_ratio: float = 0.12,
 ) -> List[Chunk]:
-    """Split text into section-aware chunks keeping markdown headings attached for context."""
-    sections = re.split(r"(?m)(?=^#{1,4}\s+)", text or "")
+    """Split text into hierarchical section-aware chunks strictly <= `max_chars` with sentence overlap."""
+    limit = max(1, int(max_chars))
+    sections = _parse_hierarchical_sections(text or "", is_markdown=is_markdown)
     chunks: List[Chunk] = []
     idx = start_index
     eff_source = source_path or filename
@@ -238,47 +490,59 @@ def chunk_markdown_sections(
     eff_roles = _normalize_roles(acl_roles)
     eff_from, eff_exp = validate_date_window(effective_from, expires_at)
 
-    for raw_sec in sections:
-        sec = raw_sec.strip()
-        if not sec:
-            continue
-        header_match = re.match(r"^(#{1,4}\s+[^\n]+)", sec)
-        header = header_match.group(1).strip() if header_match else ""
-        body = sec[len(header) :].strip() if header else sec
-
-        if not body:
-            continue
-
-        paragraphs = [p.strip() for p in re.split(r"\n\s*\n", body) if p.strip()]
-        units: List[str] = []
-        for p in paragraphs:
-            if len(p) <= max_chars:
-                units.append(p)
+    for breadcrumb, leaf_section, leaf_level, body in sections:
+        raw_header = f"{'#' * leaf_level} {breadcrumb}" if breadcrumb else ""
+        if raw_header:
+            min_body = max(1, min(limit // 2, 20))
+            max_hdr = limit - 1 - min_body
+            if max_hdr <= 0:
+                effective_header = ""
+            elif len(raw_header) > max_hdr:
+                effective_header = (
+                    raw_header[: max(1, max_hdr - 3)].rstrip() + "..."
+                    if max_hdr >= 4
+                    else raw_header[:max_hdr]
+                )
             else:
-                units.extend(_pack_sentences(_SENTENCE_SPLIT_RE.split(p), max_chars))
+                effective_header = raw_header
+        else:
+            effective_header = ""
 
-        # Greedily merge short neighboring units inside the same section.
-        merged: List[str] = []
-        buf = ""
-        for u in units:
-            cand = f"{buf}\n\n{u}".strip() if buf else u
-            if len(cand) <= max_chars:
-                buf = cand
-            else:
-                if buf:
-                    merged.append(buf)
-                buf = u
-        if buf:
-            merged.append(buf)
+        body_budget = limit - (len(effective_header) + 1 if effective_header else 0)
+        if len(body) <= body_budget:
+            pieces = [body]
+        else:
+            paragraphs = _split_paragraphs_preserving_fences(body, is_markdown=is_markdown)
+            units: List[Tuple[str, str]] = []
+            for p_idx, para in enumerate(paragraphs):
+                para_sep = "\n\n" if p_idx > 0 else ""
+                if len(para) <= body_budget:
+                    units.append((para, para_sep))
+                else:
+                    sents = split_sentences(para)
+                    first_in_para = True
+                    for sent in sents:
+                        sub_parts = (
+                            [sent]
+                            if len(sent) <= body_budget
+                            else _split_word_boundary(sent, body_budget)
+                        )
+                        for part in sub_parts:
+                            sep = para_sep if first_in_para else " "
+                            units.append((part, sep))
+                            first_in_para = False
+            pieces = _pack_units_with_overlap(units, body_budget, overlap_ratio)
 
-        for piece in merged:
-            content = f"{header}\n{piece}".strip() if header else piece
+        for piece in pieces:
+            content = f"{effective_header}\n{piece}".strip() if effective_header else piece
+            if len(content) > limit:
+                content = content[:limit]
             chunks.append(
                 Chunk(
                     chunk_id=f"{doc_id}::chunk_{idx}",
                     doc_id=doc_id,
                     filename=filename,
-                    section=header.lstrip("# ").strip(),
+                    section=leaf_section,
                     page=page,
                     chunk_index=idx,
                     text=content,
@@ -615,6 +879,7 @@ def load_document(
             acl_roles=meta["acl_roles"],
             effective_from=meta["effective_from"],
             expires_at=meta["expires_at"],
+            is_markdown=(suffix in {".md", ".markdown"}),
         )
 
     _finalize_meta(meta)
@@ -650,6 +915,7 @@ def load_document(
                         acl_roles=meta["acl_roles"],
                         effective_from=meta["effective_from"],
                         expires_at=meta["expires_at"],
+                        is_markdown=False,
                     )
                 )
             if page_count > 0 and non_empty_pages == 0:

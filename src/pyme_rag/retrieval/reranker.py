@@ -8,6 +8,8 @@ from pyme_rag.config import settings
 logger = logging.getLogger(__name__)
 _ENCODER_CACHE: Dict[str, Any] = {}
 _ENCODER_CACHE_LOCK = threading.Lock()
+_MAX_VALID_TOKEN_LIMIT = 100_000
+_CHARS_PER_TOKEN = 3
 
 
 class CrossEncoderReranker:
@@ -30,6 +32,19 @@ class CrossEncoderReranker:
             self._encoder = _ENCODER_CACHE[self.model_name]
         return self._encoder
 
+    def _resolve_max_chars(self, encoder: Any) -> int:
+        """Derive safe character cap from tokenizer.model_max_length (3 chars/token) or settings.rerank_max_chars."""
+        fallback = max(1, int(settings.rerank_max_chars))
+        tokenizer = getattr(encoder, "tokenizer", None)
+        model_max_len = getattr(tokenizer, "model_max_length", None) if tokenizer is not None else None
+        if (
+            isinstance(model_max_len, int)
+            and not isinstance(model_max_len, bool)
+            and 0 < model_max_len <= _MAX_VALID_TOKEN_LIMIT
+        ):
+            return max(1, model_max_len * _CHARS_PER_TOKEN)
+        return fallback
+
     def rerank(
         self,
         query: str,
@@ -45,8 +60,24 @@ class CrossEncoderReranker:
         limit = max(1, int(settings.rerank_top_k if top_k is None else top_k))
         floor = settings.rerank_min_score if min_score is None else min_score
 
-        texts = [c.get("text", "")[:700] for c in candidates]
-        scores = self._get_encoder().predict([(query, t) for t in texts], batch_size=32)
+        encoder = self._get_encoder()
+        max_chars = self._resolve_max_chars(encoder)
+        texts: List[str] = []
+        for c in candidates:
+            raw_text = str(c.get("text", ""))
+            if len(raw_text) > max_chars:
+                logger.debug(
+                    "Truncated reranker candidate text for doc_id=%s from %d to %d chars (model=%s).",
+                    c.get("doc_id", "<unknown>"),
+                    len(raw_text),
+                    max_chars,
+                    self.model_name,
+                )
+                texts.append(raw_text[:max_chars])
+            else:
+                texts.append(raw_text)
+
+        scores = encoder.predict([(query, t) for t in texts], batch_size=32)
 
         scored: List[Dict[str, Any]] = []
         seen_text = set()

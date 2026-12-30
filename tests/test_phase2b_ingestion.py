@@ -1,8 +1,10 @@
 """Deterministic $0 tests for Phase 2B: incremental ingestion, file guards, hierarchical chunking, and reranker."""
 import hashlib
+import logging
 import os
 from pathlib import Path
 import sqlite3
+from types import SimpleNamespace
 from typing import List
 import zipfile
 
@@ -16,9 +18,10 @@ from typer.testing import CliRunner
 from pyme_rag.access import AccessContext
 from pyme_rag.cli import app
 from pyme_rag.config import settings
-from pyme_rag.ingestion.doc_loader import Chunk, chunk_markdown_sections, load_document
+from pyme_rag.ingestion.doc_loader import Chunk, chunk_markdown_sections, load_document, split_sentences
 from pyme_rag.ingestion.table_loader import load_table_file
 from pyme_rag.retrieval.doc_index import HybridDocIndex, IngestReport, tokenize_for_bm25
+from pyme_rag.retrieval.reranker import CrossEncoderReranker
 from pyme_rag.retrieval.sqlite_store import SQLiteDocumentStore
 from pyme_rag.retrieval.vector_store import MemmapVectorStore
 
@@ -508,4 +511,187 @@ def test_file_guards_reject_oversized_and_zip_bombs_before_parsing(tmp_path, mon
         load_document(ratio_docx)
     with pytest.raises(ValueError, match="max_zip_uncompressed_bytes"):
         load_table_file(ratio_xlsx, tmp_path / "tables.db")
+
+
+# --- MED-06: Hierarchical Markdown Chunking & Reranker Truncation ---
+
+
+def test_hierarchical_markdown_chunking_breadcrumbs_fences_and_non_markdown(tmp_path):
+    md = (
+        "# Handbook\n\n"
+        "## Commercial\n\n"
+        "### Pricing\n\n"
+        "#### Volume Discounts\n"
+        "Orders over 50 units get 15% off.\n\n"
+        "```python\n"
+        "# Not a heading inside backtick fence\n"
+        "## Also not a heading\n"
+        "x = 1\n"
+        "```\n\n"
+        "~~~bash\n"
+        "# Not a heading inside tilde fence\n"
+        "echo ok\n"
+        "~~~\n\n"
+        "## Legal\n"
+        "Standard governing law is Spain.\n"
+    )
+    chunks = chunk_markdown_sections(md, doc_id="hb.md", filename="hb.md", max_chars=500)
+    assert len(chunks) == 2
+
+    # First section maintains full H1 > H2 > H3 > H4 breadcrumb and ignores # inside fences.
+    assert "Handbook > Commercial > Pricing > Volume Discounts" in chunks[0].text
+    assert chunks[0].section == "Volume Discounts"
+    assert "# Not a heading inside backtick fence" in chunks[0].text
+    assert "# Not a heading inside tilde fence" in chunks[0].text
+
+    # Second H2 resets H3 and H4 cleanly.
+    assert "Handbook > Legal" in chunks[1].text
+    assert "Pricing" not in chunks[1].text
+    assert chunks[1].section == "Legal"
+
+    # is_markdown=False ignores # headings completely (both directly and via .txt file).
+    plain_text = "# Raw Hash Line\n## Another Hash Line\nActual plain content."
+    plain_chunks = chunk_markdown_sections(
+        plain_text,
+        doc_id="notes.txt",
+        filename="notes.txt",
+        max_chars=500,
+        is_markdown=False,
+    )
+    assert len(plain_chunks) == 1
+    assert plain_chunks[0].section == ""
+    assert "# Raw Hash Line" in plain_chunks[0].text
+    assert "## Another Hash Line" in plain_chunks[0].text
+
+    txt_file = tmp_path / "notes.txt"
+    txt_file.write_text(plain_text, encoding="utf-8")
+    loaded_txt = load_document(txt_file, max_chars=500)
+    assert len(loaded_txt) == 1
+    assert loaded_txt[0].section == ""
+
+
+def test_abbreviation_safe_sentence_splitter():
+    text = (
+        "Según el Art. 15 del contrato, Acme S.L. y Beta S.A. operan con Gamma Inc. y Delta Ltd. sin recargo. "
+        "El Dr. García, el Sr. Pérez y la Sra. López revisaron e.g. tarifas e i.e. cláusulas, p. ej. costes de envío. "
+        "La factura Núm. 1.250 tiene un factor de 3.14 en euros. "
+        "Segunda frase independiente!"
+    )
+    sentences = split_sentences(text)
+    assert len(sentences) == 4
+    assert sentences[0].startswith("Según el Art. 15")
+    assert "Acme S.L." in sentences[0]
+    assert "Beta S.A." in sentences[0]
+    assert "Gamma Inc." in sentences[0]
+    assert "Delta Ltd." in sentences[0]
+    assert "Dr. García" in sentences[1]
+    assert "Sr. Pérez" in sentences[1]
+    assert "Sra. López" in sentences[1]
+    assert "e.g. tarifas" in sentences[1]
+    assert "i.e. cláusulas" in sentences[1]
+    assert "p. ej. costes" in sentences[1]
+    assert "Núm. 1.250" in sentences[2]
+    assert "3.14" in sentences[2]
+    assert sentences[3] == "Segunda frase independiente!"
+
+
+def test_chunking_strict_max_chars_sentence_overlap_and_word_boundary_fallback():
+    # 1) Strict len(chunk.text) <= max_chars INCLUDING prepended breadcrumb header + sentence overlap.
+    sentences = [f"Sentence number {i} documents policy requirement alpha_{i} clearly." for i in range(12)]
+    md = "# Master Operations Manual\n## Regional Policies\n### Shipping\n#### Express\n" + " ".join(sentences)
+    max_chars = 220
+
+    chunks = chunk_markdown_sections(md, doc_id="ops.md", filename="ops.md", max_chars=max_chars, overlap_ratio=0.12)
+    assert len(chunks) >= 3
+    for chunk in chunks:
+        assert len(chunk.text) <= max_chars, f"Chunk exceeded max_chars ({len(chunk.text)} > {max_chars})"
+        assert "Master Operations Manual > Regional Policies > Shipping > Express" in chunk.text
+
+    # Consecutive chunks share overlapping trailing sentence context.
+    body_0 = chunks[0].text.split("\n", 1)[1]
+    body_1 = chunks[1].text.split("\n", 1)[1]
+    shared_sent = any(s in body_0 and s in body_1 for s in sentences)
+    assert shared_sent, "Expected sentence-level overlap between consecutive chunks"
+
+    # Tight max_chars with very long breadcrumb still obeys strict len <= max_chars.
+    tight_chunks = chunk_markdown_sections(md, doc_id="ops.md", filename="ops.md", max_chars=60)
+    assert len(tight_chunks) > 5
+    assert all(len(c.text) <= 60 for c in tight_chunks)
+
+    # 2) Word-boundary fallback avoids mid-word splits when a single sentence exceeds budget.
+    long_sentence = " ".join(f"word{i:02d}" for i in range(30))
+    wb_chunks = chunk_markdown_sections(
+        f"# Long\n{long_sentence}",
+        doc_id="wb.md",
+        filename="wb.md",
+        max_chars=70,
+        overlap_ratio=0.0,
+    )
+    assert len(wb_chunks) >= 3
+    for chunk in wb_chunks:
+        assert len(chunk.text) <= 70
+        body = chunk.text.split("\n", 1)[1]
+        for token in body.split():
+            assert token.startswith("word") and len(token) == 6, f"Mid-word split detected: {token!r}"
+
+
+def test_cross_encoder_reranker_dynamic_limit_sentinel_guard_and_debug_log(caplog, monkeypatch):
+    class _CapturingCrossEncoder:
+        def __init__(self, model_max_length=None):
+            self.seen_texts: List[str] = []
+            if model_max_length is not None:
+                self.tokenizer = SimpleNamespace(model_max_length=model_max_length)
+
+        def predict(self, pairs, batch_size=32):
+            self.seen_texts = [doc_txt for _, doc_txt in pairs]
+            return [1.0 for _ in pairs]
+
+    # 1) Tokenizer model_max_length=300 -> cap = 900 chars (>700 preserved, 1200 truncated to 900 with DEBUG log).
+    enc_300 = _CapturingCrossEncoder(model_max_length=300)
+    reranker_300 = CrossEncoderReranker(model_name="stub-ce", encoder=enc_300)
+    text_850 = "A" * 850
+    text_1200 = "B" * 1200
+
+    with caplog.at_level(logging.DEBUG, logger="pyme_rag.retrieval.reranker"):
+        reranker_300.rerank(
+            "query",
+            [
+                {"doc_id": "d850.md", "text": text_850},
+                {"doc_id": "d1200.md", "text": text_1200},
+            ],
+            top_k=2,
+        )
+
+    assert len(enc_300.seen_texts[0]) == 850
+    assert len(enc_300.seen_texts[1]) == 900
+    assert any(
+        rec.levelno == logging.DEBUG and "Truncated" in rec.message and "d1200.md" in rec.message
+        for rec in caplog.records
+    )
+
+    # 2) Huge sentinel model_max_length (10**30) falls back safely to settings.rerank_max_chars (1600).
+    caplog.clear()
+    monkeypatch.setattr(settings, "rerank_max_chars", 1600)
+    enc_sentinel = _CapturingCrossEncoder(model_max_length=10**30)
+    reranker_sentinel = CrossEncoderReranker(model_name="sentinel-ce", encoder=enc_sentinel)
+    text_1500 = "C" * 1500
+    text_2200 = "D" * 2200
+
+    with caplog.at_level(logging.DEBUG, logger="pyme_rag.retrieval.reranker"):
+        reranker_sentinel.rerank(
+            "query",
+            [
+                {"doc_id": "d1500.md", "text": text_1500},
+                {"doc_id": "d2200.md", "text": text_2200},
+            ],
+            top_k=2,
+        )
+
+    assert len(enc_sentinel.seen_texts[0]) == 1500
+    assert len(enc_sentinel.seen_texts[1]) == 1600
+    assert any(
+        rec.levelno == logging.DEBUG and "d2200.md" in rec.message and "1600" in rec.message
+        for rec in caplog.records
+    )
+
 
