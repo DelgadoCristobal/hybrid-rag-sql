@@ -11,7 +11,7 @@ import pandas as pd
 
 from pyme_rag.ingestion.guards import _validate_file_guards
 
-SUPPORTED_TABLE_EXTS = {".csv", ".xlsx", ".xls"}
+SUPPORTED_TABLE_EXTS = {".csv", ".xlsx"}
 _SAMPLE_SCAN_LIMIT = 25
 _MAX_SAMPLES_PER_COL = 3
 _MAX_SCHEMA_CACHE_ENTRIES = 32
@@ -188,7 +188,7 @@ def load_table_file(
     sheets: Dict[str, pd.DataFrame] = {}
     if suffix == ".csv":
         sheets[sanitize_identifier(base_stem)] = pd.read_csv(path)
-    elif suffix in {".xlsx", ".xls"}:
+    elif suffix == ".xlsx":
         workbook = pd.read_excel(path, sheet_name=None)
         if len(workbook) == 1:
             df = next(iter(workbook.values()))

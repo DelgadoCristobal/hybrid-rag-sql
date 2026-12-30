@@ -1,6 +1,7 @@
-"""Minimal LiteLLM wrapper with single transient retry and deterministic defaults."""
+"""Minimal LiteLLM wrapper with configurable transient retries (default max_retries=3), secret redaction, and deterministic defaults."""
 import logging
 import random
+import re
 import time
 from typing import Optional
 
@@ -9,6 +10,25 @@ from pyme_rag.config import settings
 logger = logging.getLogger(__name__)
 
 _TRANSIENT_MARKERS = ("429", "503", "ratelimit", "resource_exhausted", "unavailable", "timeout", "overloaded")
+
+_SECRET_PATTERNS = (
+    (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+"), "Bearer [REDACTED]"),
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{6,}"), "sk-[REDACTED]"),
+    (re.compile(r"\bAIza[0-9A-Za-z_-]{6,}"), "AIza[REDACTED]"),
+    (re.compile(r"(?i)([?&](?:api_?key|key|token|access_token)=)[^&\s\"',;]+"), r"\1[REDACTED]"),
+    (
+        re.compile(r"(?i)(\b(?:api_?key|access_token|secret|password)\s*[:=]\s*[\"']?|\bkey\s*=\s*[\"']?)[^&\s\"',;]+"),
+        r"\1[REDACTED]",
+    ),
+)
+
+
+def redact_secrets(text: str) -> str:
+    """Redact common API keys, bearer tokens, and query-string credentials from text."""
+    redacted = str(text or "")
+    for pattern, replacement in _SECRET_PATTERNS:
+        redacted = pattern.sub(replacement, redacted)
+    return redacted
 
 
 class LLMClient:
@@ -53,17 +73,32 @@ class LLMClient:
         for attempt in range(self.max_retries):
             try:
                 resp = self._get_litellm().completion(**kwargs)
-                text = (resp.choices[0].message.content or "").strip()
+                choices = getattr(resp, "choices", None)
+                if not choices:
+                    raise RuntimeError("LLM response contained no choices.")
+                message = getattr(choices[0], "message", None)
+                content = getattr(message, "content", None) if message is not None else None
+                text = (content if isinstance(content, str) else "").strip()
                 if not text:
                     raise ValueError("LLM returned empty content.")
                 return text
             except Exception as exc:
                 last_err = exc
-                is_transient = any(m in str(exc).lower() for m in _TRANSIENT_MARKERS)
+                raw_msg = str(exc)
+                safe_msg = redact_secrets(raw_msg)
+                is_transient = any(m in raw_msg.lower() for m in _TRANSIENT_MARKERS)
                 if not is_transient or attempt >= self.max_retries - 1:
+                    if safe_msg != raw_msg:
+                        raise RuntimeError(safe_msg) from None
                     raise
                 wait_s = 2.0 * (2 ** attempt) + random.uniform(0.2, 0.8)
-                logger.warning("Transient LLM error (attempt %d/%d): %s. Retrying in %.1fs...", attempt + 1, self.max_retries, str(exc)[:120], wait_s)
+                logger.warning(
+                    "Transient LLM error (attempt %d/%d): %s. Retrying in %.1fs...",
+                    attempt + 1,
+                    self.max_retries,
+                    safe_msg[:120],
+                    wait_s,
+                )
                 time.sleep(wait_s)
 
-        raise RuntimeError(f"LLM failed after {self.max_retries} attempts: {last_err}")
+        raise RuntimeError(f"LLM failed after {self.max_retries} attempts: {redact_secrets(str(last_err))}")

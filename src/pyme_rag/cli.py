@@ -198,7 +198,7 @@ def eval_ragbench(
         "--rebuild-index",
         help="Force wipe and rebuild of the cached RAGBench index.",
     ),
-    output: Path = typer.Option(None, "--output", "-o", help="Output markdown path (defaults to reports/ragbench_<subset>.md)."),
+    output: Optional[Path] = typer.Option(None, "--output", "-o", help="Output markdown path (defaults to reports/ragbench_<subset>.md)."),
 ) -> None:
     """Run the $0 offline retrieval benchmark on a real public enterprise dataset (RAGBench)."""
     if not _SUBSET_RE.fullmatch(subset):

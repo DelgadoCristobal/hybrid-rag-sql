@@ -3,14 +3,14 @@ from dataclasses import dataclass, field
 import inspect
 import logging
 import re
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Set
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
 from pyme_rag.access import AccessContext, TableAccessPolicy
 from pyme_rag.config import Settings, settings
 from pyme_rag.ingestion.table_loader import get_table_columns, list_tables
-from pyme_rag.llm import LLMClient
+from pyme_rag.llm import LLMClient, redact_secrets
 from pyme_rag.retrieval.doc_index import HybridDocIndex, compute_hybrid_confidence
 from pyme_rag.retrieval.reranker import CrossEncoderReranker
 from pyme_rag.retrieval.sql_engine import SafeSQLEngine
@@ -150,6 +150,63 @@ Answer ONLY using the retrieved data inside <evidence>...</evidence> (document e
 ABSTAIN_MESSAGE = (
     "I do not have enough information in the indexed documents or tables to answer this question reliably."
 )
+
+_CITATION_REF_RE = re.compile(r"\[(\d+)\](?!\()")
+_ABSTAIN_PHRASE_RE = re.compile(
+    r"(?:"
+    r"do\s+not\s+have\s+enough\s+information|"
+    r"don['’]t\s+have\s+enough\s+information|"
+    r"not\s+enough\s+information|"
+    r"does\s+not\s+have\s+enough\s+information|"
+    r"insufficient\s+(?:information|evidence)|"
+    r"cannot\s+answer\s+(?:this\s+question|based\s+on|from\s+the)|"
+    r"unable\s+to\s+answer|"
+    r"no\s+information\s+available|"
+    r"not\s+(?:found|mentioned)\s+in\s+the\s+indexed|"
+    r"evidence\s+does\s+not\s+(?:contain|answer|provide|specify|mention)|"
+    r"no\s+tengo\s+(?:suficiente\s+)?informacion|"
+    r"no\s+hay\s+informacion\s+suficiente|"
+    r"informacion\s+insuficiente|"
+    r"no\s+hay\s+evidencia\s+suficiente|"
+    r"evidencia\s+insuficiente|"
+    r"no\s+cuento\s+con\s+suficiente\s+informacion|"
+    r"no\s+puedo\s+responder|"
+    r"no\s+es\s+posible\s+responder|"
+    r"no\s+(?:se\s+encuentra|aparece|consta)\s+en\s+los\s+documentos|"
+    r"la\s+evidencia\s+no\s+(?:contiene|responde|proporciona|menciona)"
+    r")"
+)
+
+
+def sanitize_citations(answer: str, num_citations: int) -> Tuple[str, List[int]]:
+    """Strip out-of-range [N] citation markers (valid range: 1 <= N <= num_citations)."""
+    max_idx = max(0, int(num_citations))
+    removed: List[int] = []
+
+    def _replace(match: re.Match[str]) -> str:
+        idx = int(match.group(1))
+        if 1 <= idx <= max_idx:
+            return match.group(0)
+        removed.append(idx)
+        return ""
+
+    cleaned = _CITATION_REF_RE.sub(_replace, answer or "")
+    if removed:
+        cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+        cleaned = re.sub(r"[ \t]+([.,;:!?])", r"\1", cleaned)
+        cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
+        cleaned = cleaned.strip()
+    return cleaned, removed
+
+
+def detect_abstention(answer: str) -> bool:
+    """Detect whether an answer is the canonical abstention message or EN/ES abstention prose."""
+    norm = _normalize_text(answer).strip()
+    if not norm:
+        return True
+    if _normalize_text(ABSTAIN_MESSAGE).strip() in norm:
+        return True
+    return bool(_ABSTAIN_PHRASE_RE.search(norm))
 
 
 @dataclass
@@ -351,11 +408,21 @@ def _format_evidence(citations: List[Dict[str, Any]], sql_result: Optional[Dict[
     for idx, c in enumerate(citations, start=1):
         loc = f"page {c['page']}" if c.get("page") else (c.get("section") or "body")
         blocks.append(f"[{idx}] Source: {c['filename']} ({loc})\n{c['text']}")
-    if sql_result and sql_result.get("columns"):
-        header = " | ".join(sql_result["columns"])
-        rows = [" | ".join(str(v) for v in row) for row in sql_result.get("rows", [])]
-        table_str = "\n".join([header] + rows) if rows else "(0 rows returned)"
-        blocks.append(f"[SQL] Query: {sql_result['sql']}\nResult ({sql_result['row_count']} rows):\n{table_str}")
+    if sql_result:
+        if sql_result.get("error"):
+            blocks.append(
+                f"[SQL UNAVAILABLE] Tabular lookup failed ({sql_result['error']}); answering from documents only."
+            )
+        elif sql_result.get("columns"):
+            header = " | ".join(sql_result["columns"])
+            rows = [" | ".join(str(v) for v in row) for row in sql_result.get("rows", [])]
+            table_str = "\n".join([header] + rows) if rows else "(0 rows returned)"
+            row_count = sql_result.get("row_count", len(rows))
+            if sql_result.get("truncated"):
+                table_str += (
+                    f"\n[TRUNCATED: showing first {row_count} rows; ask for an aggregate or narrower filter]"
+                )
+            blocks.append(f"[SQL] Query: {sql_result['sql']}\nResult ({row_count} rows):\n{table_str}")
     return "\n\n".join(blocks)
 
 
@@ -485,11 +552,27 @@ class PymeAssistant:
             try:
                 sql_result = self._query_sql(question, ctx)
             except Exception as exc:
-                logger.warning("SQL path failed: %s", exc)
-                sql_result = {"sql": "", "columns": [], "rows": [], "row_count": 0, "truncated": False, "error": str(exc)}
+                safe_err = redact_secrets(str(exc))
+                logger.warning("SQL path failed: %s", safe_err)
+                sql_result = {
+                    "sql": "",
+                    "columns": [],
+                    "rows": [],
+                    "row_count": 0,
+                    "truncated": False,
+                    "error": safe_err,
+                }
 
         has_doc_evidence = bool(citations)
-        has_sql_evidence = bool(sql_result and sql_result.get("row_count", 0) > 0 and sql_result.get("columns") != ["unanswerable"])
+        has_sql_evidence = bool(
+            sql_result
+            and not sql_result.get("error")
+            and str(sql_result.get("sql") or "").strip()
+            and sql_result.get("columns") != ["unanswerable"]
+        )
+        include_sql_in_evidence = has_sql_evidence or bool(
+            chosen == "both" and sql_result and sql_result.get("error")
+        )
 
         if not has_doc_evidence and not has_sql_evidence:
             return AssistantResponse(
@@ -501,22 +584,39 @@ class PymeAssistant:
                 sql_result=sql_result,
             )
 
-        evidence = _format_evidence(citations, sql_result if has_sql_evidence else None)
+        evidence = _format_evidence(citations, sql_result if include_sql_in_evidence else None)
         user_prompt = (
             f"<evidence>\n{evidence}\n</evidence>\n\n"
             f"<question>\n{question}\n</question>"
         )
-        answer = self.llm.complete(
+        raw_answer = self.llm.complete(
             prompt=user_prompt,
             system_prompt=SYNTH_SYSTEM_PROMPT,
             temperature=0.0,
             max_tokens=512,
         )
+        answer, removed_refs = sanitize_citations(raw_answer, len(citations))
+        if removed_refs:
+            logger.warning(
+                "Stripped out-of-range citation index(es) %s (available citations: %d).",
+                removed_refs,
+                len(citations),
+            )
+        if not answer.strip():
+            return AssistantResponse(
+                question=question,
+                route=chosen,
+                answer=ABSTAIN_MESSAGE,
+                abstained=True,
+                citations=citations,
+                sql_result=sql_result,
+            )
+        abstained = detect_abstention(answer)
         return AssistantResponse(
             question=question,
             route=chosen,
             answer=answer,
-            abstained=False,
+            abstained=abstained,
             citations=citations,
             sql_result=sql_result,
         )

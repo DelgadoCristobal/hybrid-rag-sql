@@ -1,7 +1,9 @@
 """Minimal Streamlit demo UI for pyme-rag-assistant."""
+import logging
 from pathlib import Path, PurePosixPath, PureWindowsPath
+import re
 import tempfile
-from typing import Optional, Set, Tuple
+from typing import Any, Mapping, Optional, Set, Tuple
 import uuid
 
 import pandas as pd
@@ -11,9 +13,88 @@ from pyme_rag.assistant import PymeAssistant
 from pyme_rag.config import settings
 from pyme_rag.ingestion.doc_loader import Chunk, SUPPORTED_DOC_EXTS, load_document, load_documents_from_dir
 from pyme_rag.ingestion.table_loader import SUPPORTED_TABLE_EXTS, list_tables, load_table_file, load_tables_from_dir
+from pyme_rag.llm import redact_secrets
 from pyme_rag.retrieval.doc_index import HybridDocIndex
 
+logger = logging.getLogger(__name__)
+
 ALLOWED_UPLOAD_EXTS: Set[str] = set(SUPPORTED_DOC_EXTS | SUPPORTED_TABLE_EXTS)
+PROJECT_ROOT: Path = Path(__file__).resolve().parents[2]
+
+_EXTERNAL_MD_IMAGE_RE = re.compile(
+    r"!\[([^\]]*)\]\(\s*<?https?://[^)>\s]+>?(?:\s+[\"'][^\"']*[\"'])?\s*\)",
+    re.IGNORECASE,
+)
+_ABS_PATH_RE = re.compile(r"(?:[A-Za-z]:\\[^\s\"']+|(?:/[^\s\"']+){2,})")
+
+
+def resolve_demo_data_dirs(project_root: Optional[Path] = None) -> Tuple[Path, Path]:
+    """Resolve demo_data/docs and demo_data/tables relative to the project root, independent of CWD."""
+    if project_root is not None:
+        base = Path(project_root) / "demo_data"
+    else:
+        candidate = PROJECT_ROOT / "demo_data"
+        base = candidate if candidate.exists() else (Path.cwd() / "demo_data")
+    return base / "docs", base / "tables"
+
+
+def sanitize_markdown(text: str) -> str:
+    """Neutralize external Markdown image tags (http/https) to prevent tracking or data exfiltration."""
+
+    def _replace(match: re.Match[str]) -> str:
+        alt = match.group(1).strip()
+        return f"[external image removed: {alt}]" if alt else "[external image removed]"
+
+    return _EXTERNAL_MD_IMAGE_RE.sub(_replace, text or "")
+
+
+def _sanitize_ui_error(exc: Exception, fallback: str, *, expose_value_error: bool = False) -> str:
+    """Return a user-safe error string with secrets and host paths stripped."""
+    if expose_value_error and isinstance(exc, ValueError):
+        cleaned = redact_secrets(str(exc))
+        cleaned = _ABS_PATH_RE.sub("<path>", cleaned).strip()
+        return cleaned or fallback
+    logger.warning("UI operation failed: %s", redact_secrets(str(exc)))
+    return fallback
+
+
+def _render_message(msg: Mapping[str, Any], st_module: Any = None) -> None:
+    """Render a chat message (history or freshly submitted turn) with citations and SQL details."""
+    if st_module is None:
+        import streamlit as st_module
+
+    content = msg.get("content", "")
+    if msg.get("role") == "assistant":
+        st_module.markdown(sanitize_markdown(content))
+    else:
+        st_module.markdown(content)
+
+    if msg.get("route"):
+        st_module.caption(f"Route: `{msg['route'].upper()}` | Abstained: `{msg.get('abstained', False)}`")
+    if msg.get("citations"):
+        with st_module.expander(f"Citations ({len(msg['citations'])})"):
+            for idx, c in enumerate(msg["citations"], start=1):
+                loc = f"p.{c['page']}" if c.get("page") else (c.get("section") or "body")
+                st_module.markdown(
+                    f"**[{idx}] {c['filename']}** ({loc}) — score: `{c.get('rerank_score', c.get('score'))}`"
+                )
+                st_module.write(c["text"])
+    sql_result = msg.get("sql_result")
+    if sql_result:
+        if sql_result.get("error"):
+            st_module.warning("Tabular lookup failed; answer is based on indexed documents only.")
+        if sql_result.get("sql"):
+            with st_module.expander("SQL Query & Result"):
+                st_module.code(sql_result["sql"], language="sql")
+                if sql_result.get("truncated"):
+                    row_count = sql_result.get("row_count", len(sql_result.get("rows", [])))
+                    st_module.caption(
+                        f"Truncated: showing first {row_count} rows; ask for an aggregate or narrower filter."
+                    )
+                if sql_result.get("rows"):
+                    st_module.dataframe(pd.DataFrame(sql_result["rows"], columns=sql_result["columns"]))
+                elif not sql_result.get("error"):
+                    st_module.caption("(0 rows returned)")
 
 
 def sanitize_upload_filename(raw_name: str, allowed_exts: Optional[Set[str]] = None) -> str:
@@ -107,12 +188,17 @@ def render_app() -> None:
     with st.sidebar:
         st.header("Knowledge Base")
         if st.button("Load demo_data/", use_container_width=True):
-            chunks = load_documents_from_dir(Path("demo_data/docs"), max_chars=settings.chunk_max_chars)
-            assistant.doc_index.index_chunks(chunks)
-            load_tables_from_dir(Path("demo_data/tables"), settings.tables_db_path)
-            st.success("Loaded demo documents and SQL tables.")
+            try:
+                demo_docs_dir, demo_tables_dir = resolve_demo_data_dirs()
+                chunks = load_documents_from_dir(demo_docs_dir, max_chars=settings.chunk_max_chars)
+                assistant.doc_index.index_chunks(chunks)
+                load_tables_from_dir(demo_tables_dir, settings.tables_db_path)
+                st.success("Loaded demo documents and SQL tables.")
+            except Exception as exc:
+                st.error(_sanitize_ui_error(exc, "Failed to load demo data. Check server logs for details."))
 
-        uploaded = st.file_uploader("Upload docs or tables", type=["md", "txt", "pdf", "docx", "csv", "xlsx"])
+        upload_types = sorted(ext.lstrip(".") for ext in ALLOWED_UPLOAD_EXTS)
+        uploaded = st.file_uploader("Upload docs or tables", type=upload_types)
         if uploaded and st.button("Index upload", use_container_width=True):
             try:
                 with tempfile.TemporaryDirectory() as tmp:
@@ -135,8 +221,14 @@ def render_app() -> None:
                     elif suffix in SUPPORTED_TABLE_EXTS:
                         counts = load_table_file(tmp_path, settings.tables_db_path, display_name=safe_name)
                         st.success(f"Loaded SQL table(s): {counts}")
-            except ValueError as exc:
-                st.error(str(exc))
+            except Exception as exc:
+                st.error(
+                    _sanitize_ui_error(
+                        exc,
+                        "Failed to index uploaded file. Check server logs for details.",
+                        expose_value_error=True,
+                    )
+                )
 
         st.divider()
         mode = st.selectbox("Mode", ["auto", "hybrid", "dense", "sql"])
@@ -152,33 +244,19 @@ def render_app() -> None:
 
     for msg in st.session_state.messages:
         with st.chat_message(msg["role"]):
-            st.markdown(msg["content"])
-            if msg.get("route"):
-                st.caption(f"Route: `{msg['route'].upper()}` | Abstained: `{msg.get('abstained', False)}`")
-            if msg.get("citations"):
-                with st.expander(f"Citations ({len(msg['citations'])})"):
-                    for idx, c in enumerate(msg["citations"], start=1):
-                        loc = f"p.{c['page']}" if c.get("page") else (c.get("section") or "body")
-                        st.markdown(f"**[{idx}] {c['filename']}** ({loc}) — score: `{c.get('rerank_score', c.get('score'))}`")
-                        st.write(c["text"])
-            if msg.get("sql_result") and msg["sql_result"].get("sql"):
-                with st.expander("SQL Query & Result"):
-                    st.code(msg["sql_result"]["sql"], language="sql")
-                    if msg["sql_result"].get("rows"):
-                        st.dataframe(pd.DataFrame(msg["sql_result"]["rows"], columns=msg["sql_result"]["columns"]))
+            _render_message(msg, st_module=st)
 
     prompt = st.chat_input("Ask about contracts, policies, invoices, or inventory...")
     if prompt:
-        st.session_state.messages.append({"role": "user", "content": prompt})
+        user_msg = {"role": "user", "content": prompt}
+        st.session_state.messages.append(user_msg)
         with st.chat_message("user"):
-            st.markdown(prompt)
+            _render_message(user_msg, st_module=st)
         with st.chat_message("assistant"):
-            with st.spinner("Searching..."):
-                res = assistant.ask(prompt, mode=mode, access=session_access)
-            st.markdown(res.answer)
-            st.caption(f"Route: `{res.route.upper()}` | Abstained: `{res.abstained}`")
-            st.session_state.messages.append(
-                {
+            try:
+                with st.spinner("Searching..."):
+                    res = assistant.ask(prompt, mode=mode, access=session_access)
+                assistant_msg = {
                     "role": "assistant",
                     "content": res.answer,
                     "route": res.route,
@@ -186,7 +264,10 @@ def render_app() -> None:
                     "citations": res.citations,
                     "sql_result": res.sql_result,
                 }
-            )
+                _render_message(assistant_msg, st_module=st)
+                st.session_state.messages.append(assistant_msg)
+            except Exception as exc:
+                st.error(_sanitize_ui_error(exc, "Unable to answer right now. Check server logs for details."))
 
 
 if __name__ == "__main__":

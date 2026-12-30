@@ -464,8 +464,8 @@ class SafeSQLEngine:
 
         try:
             return execute_readonly(self.db_path, sql, max_rows=limit, allowed_tables=effective_allowed)
-        except Exception as first_err:
-            # One self-correction attempt on SQL syntax/column errors.
+        except sqlite3.OperationalError as first_err:
+            # One self-correction attempt only on SQLite operational (syntax/column) errors.
             repair_prompt = (
                 f"<schema>\n{schema}\n</schema>\n\n"
                 f"<constraints>\nReturn at most {limit} rows unless the question asks for an aggregate.\n</constraints>\n\n"
