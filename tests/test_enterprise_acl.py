@@ -10,12 +10,12 @@ import pandas as pd
 import pytest
 from typer.testing import CliRunner
 
-from pyme_rag.access import AccessContext, TableAccessPolicy, TableRule, validate_date_window, validate_iso_date
-from pyme_rag.assistant import ABSTAIN_MESSAGE, PymeAssistant
-from pyme_rag.cli import app
-from pyme_rag.config import settings
-from pyme_rag.ingestion import table_loader
-from pyme_rag.ingestion.doc_loader import (
+from hybrid_rag_sql.access import AccessContext, TableAccessPolicy, TableRule, validate_date_window, validate_iso_date
+from hybrid_rag_sql.assistant import ABSTAIN_MESSAGE, HybridRagSqlAssistant
+from hybrid_rag_sql.cli import app
+from hybrid_rag_sql.config import settings
+from hybrid_rag_sql.ingestion import table_loader
+from hybrid_rag_sql.ingestion.doc_loader import (
     Chunk,
     DocChunk,
     chunk_markdown_sections,
@@ -23,19 +23,19 @@ from pyme_rag.ingestion.doc_loader import (
     load_documents_from_dir,
     parse_markdown_frontmatter,
 )
-from pyme_rag.ingestion.table_loader import (
+from hybrid_rag_sql.ingestion.table_loader import (
     get_schema_summary,
     invalidate_schema_cache,
     load_table_file,
     select_relevant_tables,
 )
-from pyme_rag.retrieval.doc_index import HybridDocIndex, tokenize_for_bm25
-from pyme_rag.retrieval.ports import DocumentStore, VectorStore
-from pyme_rag.retrieval.reranker import CrossEncoderReranker
-from pyme_rag.retrieval.sqlite_store import SQLiteDocumentStore
-from pyme_rag.retrieval.sql_engine import SafeSQLEngine, execute_readonly
-from pyme_rag.retrieval.vector_store import MemmapVectorStore
-from pyme_rag.ui import load_uploaded_document
+from hybrid_rag_sql.retrieval.doc_index import HybridDocIndex, tokenize_for_bm25
+from hybrid_rag_sql.retrieval.ports import DocumentStore, VectorStore
+from hybrid_rag_sql.retrieval.reranker import CrossEncoderReranker
+from hybrid_rag_sql.retrieval.sqlite_store import SQLiteDocumentStore
+from hybrid_rag_sql.retrieval.sql_engine import SafeSQLEngine, execute_readonly
+from hybrid_rag_sql.retrieval.vector_store import MemmapVectorStore
+from hybrid_rag_sql.ui import load_uploaded_document
 
 
 class _DeterministicHashEncoder:
@@ -259,7 +259,7 @@ def test_department_role_isolation_and_empty_roles_fail_closed(tmp_path):
             tenant_id="acme", roles=frozenset({"hr"}), departments=frozenset({"sales"})
         )
 
-        # Sales user must NEVER receive HR chunks across BM25, Dense, Hybrid, or PymeAssistant.ask.
+        # Sales user must NEVER receive HR chunks across BM25, Dense, Hybrid, or HybridRagSqlAssistant.ask.
         assert idx.search_bm25("Executive bonus salary", top_k=5, access=sales_ctx) == []
         dense_sales = idx.search_dense("Executive bonus salary", top_k=5, access=sales_ctx)
         assert all(h["department"] != "hr" for h in dense_sales)
@@ -286,9 +286,9 @@ def test_department_role_isolation_and_empty_roles_fail_closed(tmp_path):
         # Holding HR role without HR department still blocks restricted department chunk.
         assert idx.search_hybrid("Executive bonus salary", top_k=5, access=role_without_dept_ctx) == []
 
-        # End-to-end PymeAssistant.ask isolation: sales user asking about HR-only doc gets no HR citation.
+        # End-to-end HybridRagSqlAssistant.ask isolation: sales user asking about HR-only doc gets no HR citation.
         llm = _StaticLLM("Grounded answer [1].")
-        assistant = PymeAssistant(
+        assistant = HybridRagSqlAssistant(
             doc_index=idx,
             reranker=CrossEncoderReranker(encoder=_HighScoreReranker()),
             sql_engine=SafeSQLEngine(db_path=tmp_path / "missing.db", llm_client=llm),
@@ -502,7 +502,7 @@ def test_require_access_context_enforces_explicit_context(tmp_path, monkeypatch)
     with HybridDocIndex(db_path=tmp_path / "req.db", encoder=_DeterministicHashEncoder()) as idx:
         idx.index_chunks(chunk_markdown_sections("# Doc\nHello world.", doc_id="d.md", filename="d.md"))
         llm = _StaticLLM("Hello [1].")
-        assistant = PymeAssistant(
+        assistant = HybridRagSqlAssistant(
             doc_index=idx,
             reranker=CrossEncoderReranker(encoder=_HighScoreReranker()),
             sql_engine=SafeSQLEngine(db_path=tmp_path / "missing.db", llm_client=llm),
@@ -816,7 +816,7 @@ def test_frontmatter_manifest_folder_inference_and_cli_flags(tmp_path, monkeypat
 
     # CLI ingest accepts --tenant, --department, --roles, --effective-from, --expires-at.
     monkeypatch.setattr(settings, "storage_dir", tmp_path / "storage")
-    monkeypatch.setattr("pyme_rag.retrieval.doc_index._default_encoder", lambda _m: _DeterministicHashEncoder())
+    monkeypatch.setattr("hybrid_rag_sql.retrieval.doc_index._default_encoder", lambda _m: _DeterministicHashEncoder())
     cli_docs = tmp_path / "cli_docs"
     cli_docs.mkdir()
     (cli_docs / "memo.md").write_text("# Memo\nQuarterly update.", encoding="utf-8")

@@ -2,8 +2,8 @@ import hashlib
 import numpy as np
 import pytest
 
-from pyme_rag.ingestion.doc_loader import chunk_markdown_sections, load_document
-from pyme_rag.retrieval.doc_index import HybridDocIndex, reciprocal_rank_fusion, tokenize_for_bm25
+from hybrid_rag_sql.ingestion.doc_loader import chunk_markdown_sections, load_document
+from hybrid_rag_sql.retrieval.doc_index import HybridDocIndex, reciprocal_rank_fusion, tokenize_for_bm25
 
 
 class _HashEncoder:

@@ -1,4 +1,4 @@
-# pyme-rag-assistant — Enterprise Hybrid RAG + Safe SQL
+# hybrid-rag-sql — Enterprise Hybrid RAG + Safe SQL
 
 A benchmark-driven retrieval-augmented generation system for mid-size and large enterprises that must separate unstructured documents from structured operational tables instead of forcing everything into a vector database. The architecture is local-first, multi-tenant, fail-closed by default, and fully auditable.
 
@@ -109,24 +109,24 @@ python -m venv .venv
 pip install -e ".[ui,eval]"
 
 # 2. Reproduce all three real enterprise benchmarks ($0.00, zero API keys required)
-pyme-rag eval-ragbench --subset techqa --split test --samples 0
-pyme-rag eval-ragbench --subset cuad --split test --samples 0
-pyme-rag eval-ragbench --subset finqa --split test --samples 300
+hybrid-rag-sql eval-ragbench --subset techqa --split test --samples 0
+hybrid-rag-sql eval-ragbench --subset cuad --split test --samples 0
+hybrid-rag-sql eval-ragbench --subset finqa --split test --samples 300
 
 # 3. Ingest the operational demo (docs + CSV tables) and run the internal retrieval benchmark
-pyme-rag ingest
-pyme-rag eval-retrieval
+hybrid-rag-sql ingest
+hybrid-rag-sql eval-retrieval
 
 # 4. Optional offline scale/ACL stress benchmark (100,000 chunks)
 python scripts/bench_scale_100k.py
 
 # 5. Ask live questions or launch the Streamlit demo (requires LLM_MODEL key or Ollama)
 copy .env.example .env
-pyme-rag ask "Which SKUs are below minimum stock?"
-pyme-rag ui
+hybrid-rag-sql ask "Which SKUs are below minimum stock?"
+hybrid-rag-sql ui
 ```
 
-*(You can also invoke the CLI via `python -m pyme_rag.cli ...` without installing console scripts.)*
+*(You can also invoke the CLI via `python -m hybrid_rag_sql.cli ...` without installing console scripts.)*
 
 ## Project Layout
 
@@ -138,7 +138,7 @@ reports/
   ragbench_cuad.md            # CUAD full metrics + paired statistical tests
   ragbench_finqa.md           # FinQA metrics + paired statistical tests
   retrieval_benchmark.md      # Internal demo retrieval benchmark
-src/pyme_rag/
+src/hybrid_rag_sql/
   access.py                   # Fail-closed multi-tenant ACLs, date windows, table RBAC
   config.py                   # Pydantic settings (use_reranker=False default)
   llm.py                      # Minimal LiteLLM wrapper (single retry, temp=0.0)

@@ -1,6 +1,6 @@
 import numpy as np
 
-from pyme_rag.evaluation.ragbench_loader import (
+from hybrid_rag_sql.evaluation.ragbench_loader import (
     any_gold_chunk_rank,
     any_gold_rank,
     build_ragbench_retrieval_set,
@@ -8,7 +8,7 @@ from pyme_rag.evaluation.ragbench_loader import (
     pack_sentences_into_chunks,
     run_within_doc_retrieval_benchmark,
 )
-from pyme_rag.retrieval.reranker import CrossEncoderReranker
+from hybrid_rag_sql.retrieval.reranker import CrossEncoderReranker
 
 
 def test_extract_gold_doc_indices_parses_and_dedups():

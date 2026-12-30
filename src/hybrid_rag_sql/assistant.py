@@ -7,14 +7,14 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
-from pyme_rag.access import AccessContext, TableAccessPolicy
-from pyme_rag.config import Settings, settings
-from pyme_rag.ingestion.table_loader import get_table_columns, list_tables
-from pyme_rag.llm import LLMClient, sanitize_error_text
-from pyme_rag.retrieval.doc_index import HybridDocIndex, compute_hybrid_confidence
-from pyme_rag.retrieval.reranker import CrossEncoderReranker
-from pyme_rag.retrieval.sql_engine import SafeSQLEngine
-from pyme_rag.retrieval.sqlite_store import fold_diacritics
+from hybrid_rag_sql.access import AccessContext, TableAccessPolicy
+from hybrid_rag_sql.config import Settings, settings
+from hybrid_rag_sql.ingestion.table_loader import get_table_columns, list_tables
+from hybrid_rag_sql.llm import LLMClient, sanitize_error_text
+from hybrid_rag_sql.retrieval.doc_index import HybridDocIndex, compute_hybrid_confidence
+from hybrid_rag_sql.retrieval.reranker import CrossEncoderReranker
+from hybrid_rag_sql.retrieval.sql_engine import SafeSQLEngine
+from hybrid_rag_sql.retrieval.sqlite_store import fold_diacritics
 
 logger = logging.getLogger(__name__)
 
@@ -437,7 +437,7 @@ def _format_evidence(citations: List[Dict[str, Any]], sql_result: Optional[Dict[
     return "\n\n".join(blocks)
 
 
-class PymeAssistant:
+class HybridRagSqlAssistant:
     """Unified SMB RAG assistant combining Hybrid Doc Retrieval and Read-Only SQL."""
 
     def __init__(

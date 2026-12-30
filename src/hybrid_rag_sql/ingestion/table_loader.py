@@ -9,7 +9,7 @@ import unicodedata
 
 import pandas as pd
 
-from pyme_rag.ingestion.guards import _validate_file_guards
+from hybrid_rag_sql.ingestion.guards import _validate_file_guards
 
 SUPPORTED_TABLE_EXTS = {".csv", ".xlsx"}
 _SAMPLE_SCAN_LIMIT = 25

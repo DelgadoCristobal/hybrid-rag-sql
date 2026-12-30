@@ -11,18 +11,18 @@ import tempfile
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-from pyme_rag.config import Settings, settings
-from pyme_rag.evaluation.benchmark import (
+from hybrid_rag_sql.config import Settings, settings
+from hybrid_rag_sql.evaluation.benchmark import (
     build_paired_retrieval_tests,
     build_reproducibility_metadata,
     compute_abstention_metrics,
     compute_latency_percentiles,
     compute_retrieval_metrics,
 )
-from pyme_rag.ingestion.doc_loader import Chunk, chunk_markdown_sections
-from pyme_rag.retrieval.doc_index import HybridDocIndex, compute_hybrid_confidence
-from pyme_rag.retrieval.reranker import CrossEncoderReranker
-from pyme_rag.retrieval.sqlite_store import INDEX_SCHEMA_VERSION
+from hybrid_rag_sql.ingestion.doc_loader import Chunk, chunk_markdown_sections
+from hybrid_rag_sql.retrieval.doc_index import HybridDocIndex, compute_hybrid_confidence
+from hybrid_rag_sql.retrieval.reranker import CrossEncoderReranker
+from hybrid_rag_sql.retrieval.sqlite_store import INDEX_SCHEMA_VERSION
 
 _LEADING_DIGITS_RE = re.compile(r"^(\d+)")
 RAGBENCH_CACHE_SCHEMA_VERSION = INDEX_SCHEMA_VERSION

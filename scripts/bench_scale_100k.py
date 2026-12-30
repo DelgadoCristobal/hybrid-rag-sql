@@ -13,9 +13,9 @@ _SRC_DIR = Path(__file__).resolve().parent.parent / "src"
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
-from pyme_rag.access import AccessContext  # noqa: E402
-from pyme_rag.ingestion.doc_loader import Chunk  # noqa: E402
-from pyme_rag.retrieval.doc_index import HybridDocIndex  # noqa: E402
+from hybrid_rag_sql.access import AccessContext  # noqa: E402
+from hybrid_rag_sql.ingestion.doc_loader import Chunk  # noqa: E402
+from hybrid_rag_sql.retrieval.doc_index import HybridDocIndex  # noqa: E402
 
 N_CHUNKS = 100_000
 DIM = 384
@@ -145,7 +145,7 @@ def _pct(values: List[float]) -> Tuple[float, float]:
 def main() -> int:
     rng = np.random.default_rng(2026)
 
-    with tempfile.TemporaryDirectory(prefix="pyme_bench_100k_") as tmp_dir:
+    with tempfile.TemporaryDirectory(prefix="hybrid_rag_sql_bench_100k_") as tmp_dir:
         db_path = Path(tmp_dir) / "docs.db"
         t_index_start = time.perf_counter()
         total_expired = 0
@@ -318,7 +318,7 @@ def main() -> int:
     adm_h_p50, adm_h_p95 = _pct(admin_hybrid_ms)
     or_p50, or_p95 = _pct(fts_or_ms)
 
-    print("=== pyme-rag-assistant Phase 2A 100k-Chunk Scale & ACL Benchmark ($0, precomputed query vectors) ===")
+    print("=== hybrid-rag-sql Phase 2A 100k-Chunk Scale & ACL Benchmark ($0, precomputed query vectors) ===")
     print(
         f"Indexed chunks        : {total_indexed:,} ({DIM}-dim float16, 2 tenants, 5 departments, "
         f"{expired_pct:.1f}% expired)"

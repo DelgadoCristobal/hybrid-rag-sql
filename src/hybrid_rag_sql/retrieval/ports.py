@@ -3,8 +3,8 @@ from typing import Any, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple
 
 import numpy as np
 
-from pyme_rag.access import AccessContext
-from pyme_rag.ingestion.doc_loader import Chunk
+from hybrid_rag_sql.access import AccessContext
+from hybrid_rag_sql.ingestion.doc_loader import Chunk
 
 
 @runtime_checkable

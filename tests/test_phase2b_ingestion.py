@@ -16,22 +16,22 @@ import pandas as pd
 import pytest
 from typer.testing import CliRunner
 
-from pyme_rag.access import AccessContext
-from pyme_rag.cli import app
-from pyme_rag.config import settings
-from pyme_rag.ingestion.doc_loader import (
+from hybrid_rag_sql.access import AccessContext
+from hybrid_rag_sql.cli import app
+from hybrid_rag_sql.config import settings
+from hybrid_rag_sql.ingestion.doc_loader import (
     Chunk,
     chunk_markdown_sections,
     load_document,
     resolve_document_metadata_and_hash,
     split_sentences,
 )
-from pyme_rag.ingestion.guards import _validate_file_guards
-from pyme_rag.ingestion.table_loader import load_table_file
-from pyme_rag.retrieval.doc_index import HybridDocIndex, IngestReport, tokenize_for_bm25
-from pyme_rag.retrieval.reranker import CrossEncoderReranker
-from pyme_rag.retrieval.sqlite_store import SQLiteDocumentStore
-from pyme_rag.retrieval.vector_store import MemmapVectorStore
+from hybrid_rag_sql.ingestion.guards import _validate_file_guards
+from hybrid_rag_sql.ingestion.table_loader import load_table_file
+from hybrid_rag_sql.retrieval.doc_index import HybridDocIndex, IngestReport, tokenize_for_bm25
+from hybrid_rag_sql.retrieval.reranker import CrossEncoderReranker
+from hybrid_rag_sql.retrieval.sqlite_store import SQLiteDocumentStore
+from hybrid_rag_sql.retrieval.vector_store import MemmapVectorStore
 
 
 class _CountingHashEncoder:
@@ -217,7 +217,7 @@ def test_prune_removes_deleted_doc_and_vector_slots_without_touching_other_tenan
 
     # Also verify CLI --prune flag and IngestReport output.
     monkeypatch.setattr(settings, "storage_dir", tmp_path / "cli_storage")
-    monkeypatch.setattr("pyme_rag.retrieval.doc_index._default_encoder", lambda _m: _CountingHashEncoder(dim=32))
+    monkeypatch.setattr("hybrid_rag_sql.retrieval.doc_index._default_encoder", lambda _m: _CountingHashEncoder(dim=32))
     cli_dir = tmp_path / "cli_docs"
     cli_dir.mkdir()
     (cli_dir / "d1.md").write_text("# D1\nDoc one.", encoding="utf-8")
@@ -458,7 +458,7 @@ def test_pdf_page_cap_raises_and_scanned_pdf_emits_warning_in_report_and_cli(tmp
 
     # Verify CLI displays the warning to the user.
     monkeypatch.setattr(settings, "storage_dir", tmp_path / "cli_pdf_storage")
-    monkeypatch.setattr("pyme_rag.retrieval.doc_index._default_encoder", lambda _m: _CountingHashEncoder(dim=32))
+    monkeypatch.setattr("hybrid_rag_sql.retrieval.doc_index._default_encoder", lambda _m: _CountingHashEncoder(dim=32))
     runner = CliRunner()
     cli_res = runner.invoke(
         app,
@@ -660,7 +660,7 @@ def test_cross_encoder_reranker_dynamic_limit_sentinel_guard_and_debug_log(caplo
     text_850 = "A" * 850
     text_1200 = "B" * 1200
 
-    with caplog.at_level(logging.DEBUG, logger="pyme_rag.retrieval.reranker"):
+    with caplog.at_level(logging.DEBUG, logger="hybrid_rag_sql.retrieval.reranker"):
         reranker_300.rerank(
             "query",
             [
@@ -685,7 +685,7 @@ def test_cross_encoder_reranker_dynamic_limit_sentinel_guard_and_debug_log(caplo
     text_1500 = "C" * 1500
     text_2200 = "D" * 2200
 
-    with caplog.at_level(logging.DEBUG, logger="pyme_rag.retrieval.reranker"):
+    with caplog.at_level(logging.DEBUG, logger="hybrid_rag_sql.retrieval.reranker"):
         reranker_sentinel.rerank(
             "query",
             [

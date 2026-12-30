@@ -1,6 +1,6 @@
 import numpy as np
 
-from pyme_rag.evaluation.statistics import apply_holm, compare_paired, holm_adjust, rank_biserial_kerby
+from hybrid_rag_sql.evaluation.statistics import apply_holm, compare_paired, holm_adjust, rank_biserial_kerby
 
 
 def test_rank_biserial_kerby_extreme_and_zero():

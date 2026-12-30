@@ -1,8 +1,8 @@
 import pandas as pd
 import pytest
 
-from pyme_rag.ingestion.table_loader import get_schema_summary, list_tables, load_table_file
-from pyme_rag.retrieval.sql_engine import SafeSQLEngine, execute_readonly, validate_readonly_sql
+from hybrid_rag_sql.ingestion.table_loader import get_schema_summary, list_tables, load_table_file
+from hybrid_rag_sql.retrieval.sql_engine import SafeSQLEngine, execute_readonly, validate_readonly_sql
 
 
 @pytest.fixture

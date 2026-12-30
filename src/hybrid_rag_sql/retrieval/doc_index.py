@@ -6,21 +6,21 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
-from pyme_rag.access import AccessContext
-from pyme_rag.config import Settings, settings
-from pyme_rag.ingestion.doc_loader import (
+from hybrid_rag_sql.access import AccessContext
+from hybrid_rag_sql.config import Settings, settings
+from hybrid_rag_sql.ingestion.doc_loader import (
     Chunk,
     discover_documents_in_dir,
     load_document,
 )
-from pyme_rag.retrieval.ports import DocumentStore, VectorStore
-from pyme_rag.retrieval.sqlite_store import (
+from hybrid_rag_sql.retrieval.ports import DocumentStore, VectorStore
+from hybrid_rag_sql.retrieval.sqlite_store import (
     SQLiteDocumentStore,
     compute_chunks_sha256,
     fold_diacritics,
     tokenize_for_bm25,
 )
-from pyme_rag.retrieval.vector_store import MemmapVectorStore, normalize_rows_f32
+from hybrid_rag_sql.retrieval.vector_store import MemmapVectorStore, normalize_rows_f32
 
 _ENCODER_CACHE: Dict[str, Any] = {}
 _ENCODER_CACHE_LOCK = threading.Lock()

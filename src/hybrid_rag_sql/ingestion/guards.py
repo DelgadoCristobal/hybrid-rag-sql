@@ -4,7 +4,7 @@ from typing import Optional
 import zipfile
 import zlib
 
-from pyme_rag.config import settings
+from hybrid_rag_sql.config import settings
 
 OOXML_ZIP_EXTS = frozenset({".docx", ".xlsx", ".xlsm", ".pptx"})
 _STREAM_CHUNK_BYTES = 65_536

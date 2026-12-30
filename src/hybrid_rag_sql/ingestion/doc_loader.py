@@ -7,9 +7,9 @@ from pathlib import Path
 import re
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from pyme_rag.access import validate_date_window, validate_iso_date
-from pyme_rag.config import settings
-from pyme_rag.ingestion.guards import _validate_file_guards
+from hybrid_rag_sql.access import validate_date_window, validate_iso_date
+from hybrid_rag_sql.config import settings
+from hybrid_rag_sql.ingestion.guards import _validate_file_guards
 
 logger = logging.getLogger(__name__)
 

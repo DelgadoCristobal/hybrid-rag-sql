@@ -3,7 +3,7 @@ import logging
 import threading
 from typing import Any, Dict, List, Optional
 
-from pyme_rag.config import Settings, settings
+from hybrid_rag_sql.config import Settings, settings
 
 logger = logging.getLogger(__name__)
 _ENCODER_CACHE: Dict[str, Any] = {}

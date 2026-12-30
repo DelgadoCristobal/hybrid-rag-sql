@@ -10,13 +10,13 @@ from typing import Any, Callable, Dict, Hashable, List, Mapping, Optional, Seque
 
 import numpy as np
 
-from pyme_rag.assistant import PymeAssistant, route_question
-from pyme_rag.config import Settings, settings
-from pyme_rag.evaluation.statistics import apply_holm, compare_paired
-from pyme_rag.retrieval.doc_index import HybridDocIndex, compute_hybrid_confidence
-from pyme_rag.retrieval.reranker import CrossEncoderReranker
-from pyme_rag.retrieval.sql_engine import execute_readonly
-from pyme_rag.retrieval.sqlite_store import fold_diacritics
+from hybrid_rag_sql.assistant import HybridRagSqlAssistant, route_question
+from hybrid_rag_sql.config import Settings, settings
+from hybrid_rag_sql.evaluation.statistics import apply_holm, compare_paired
+from hybrid_rag_sql.retrieval.doc_index import HybridDocIndex, compute_hybrid_confidence
+from hybrid_rag_sql.retrieval.reranker import CrossEncoderReranker
+from hybrid_rag_sql.retrieval.sql_engine import execute_readonly
+from hybrid_rag_sql.retrieval.sqlite_store import fold_diacritics
 
 _CITATION_RE = re.compile(r"\[(\d+)\]")
 _NUMBER_RE = re.compile(r"(?<![a-zA-Z0-9_])[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![a-zA-Z0-9_])")
@@ -803,7 +803,7 @@ def _validate_citations(answer: str, citations: Sequence[Dict[str, Any]], *, rou
 
 def run_qa_benchmark(
     questions_path: Path,
-    assistant: PymeAssistant,
+    assistant: HybridRagSqlAssistant,
     output_path: Optional[Path] = None,
     *,
     config: Optional[Settings] = None,

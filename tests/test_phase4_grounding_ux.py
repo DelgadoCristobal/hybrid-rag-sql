@@ -12,24 +12,24 @@ import pandas as pd
 import pytest
 from typer.testing import CliRunner
 
-from pyme_rag import llm as llm_mod
-from pyme_rag.assistant import (
+from hybrid_rag_sql import llm as llm_mod
+from hybrid_rag_sql.assistant import (
     ABSTAIN_MESSAGE,
-    PymeAssistant,
+    HybridRagSqlAssistant,
     _format_evidence,
     detect_abstention,
     sanitize_citations,
 )
-from pyme_rag.cli import app
-from pyme_rag.config import Settings, settings
-from pyme_rag.ingestion.doc_loader import SUPPORTED_DOC_EXTS, chunk_markdown_sections
-from pyme_rag.ingestion.table_loader import SUPPORTED_TABLE_EXTS, load_table_file
-from pyme_rag.llm import LLMClient, redact_secrets
-from pyme_rag.retrieval.doc_index import HybridDocIndex, tokenize_for_bm25
-from pyme_rag.retrieval.reranker import CrossEncoderReranker
-from pyme_rag.retrieval.sql_engine import SafeSQLEngine
-from pyme_rag.retrieval.vector_store import MemmapVectorStore
-from pyme_rag.ui import (
+from hybrid_rag_sql.cli import app
+from hybrid_rag_sql.config import Settings, settings
+from hybrid_rag_sql.ingestion.doc_loader import SUPPORTED_DOC_EXTS, chunk_markdown_sections
+from hybrid_rag_sql.ingestion.table_loader import SUPPORTED_TABLE_EXTS, load_table_file
+from hybrid_rag_sql.llm import LLMClient, redact_secrets
+from hybrid_rag_sql.retrieval.doc_index import HybridDocIndex, tokenize_for_bm25
+from hybrid_rag_sql.retrieval.reranker import CrossEncoderReranker
+from hybrid_rag_sql.retrieval.sql_engine import SafeSQLEngine
+from hybrid_rag_sql.retrieval.vector_store import MemmapVectorStore
+from hybrid_rag_sql.ui import (
     ALLOWED_UPLOAD_EXTS,
     PROJECT_ROOT,
     _render_message,
@@ -96,7 +96,7 @@ def test_med01_legitimate_zero_row_sql_does_not_abstain(tmp_path):
         "row_count": 0,
         "truncated": False,
     }
-    assistant = PymeAssistant(
+    assistant = HybridRagSqlAssistant(
         doc_index=idx,
         sql_engine=_FakeSQL(tmp_path / "missing.db", result=sql_res),
         llm_client=llm,
@@ -121,7 +121,7 @@ def test_med01_unanswerable_sql_still_abstains(tmp_path):
         "row_count": 0,
         "truncated": False,
     }
-    assistant = PymeAssistant(
+    assistant = HybridRagSqlAssistant(
         doc_index=idx,
         sql_engine=_FakeSQL(tmp_path / "missing.db", result=sql_res),
         llm_client=llm,
@@ -164,7 +164,7 @@ def test_med01_both_mode_surfaces_sql_failure_notice_and_redacts_secrets(tmp_pat
             )
         )
         llm = _CapturingLLM("Late payment interest policy is 8% [1].")
-        assistant = PymeAssistant(
+        assistant = HybridRagSqlAssistant(
             doc_index=idx,
             sql_engine=_FakeSQL(db_path, exc=RuntimeError("DB call failed with Bearer tok_secret_123")),
             llm_client=llm,
@@ -234,7 +234,7 @@ def test_med09_assistant_sets_abstained_on_prose_abstention_and_strips_bad_citat
             chunk_markdown_sections("# Policy\nStandard SLA is 4 hours.", doc_id="sla.md", filename="sla.md")
         )
         llm_prose = _CapturingLLM("No hay evidencia suficiente para responder [9].")
-        assistant = PymeAssistant(
+        assistant = HybridRagSqlAssistant(
             doc_index=idx,
             sql_engine=_FakeSQL(tmp_path / "missing.db", result={}),
             llm_client=llm_prose,
@@ -246,7 +246,7 @@ def test_med09_assistant_sets_abstained_on_prose_abstention_and_strips_bad_citat
 
         # Answer containing only stripped citation falls back to ABSTAIN_MESSAGE.
         llm_only_bad = _CapturingLLM("[9]")
-        assistant_empty = PymeAssistant(
+        assistant_empty = HybridRagSqlAssistant(
             doc_index=idx,
             sql_engine=_FakeSQL(tmp_path / "missing.db", result={}),
             llm_client=llm_only_bad,
@@ -290,7 +290,7 @@ def test_med09_llm_client_empty_choices_retry_and_secret_redaction(monkeypatch, 
 
     client_retry = LLMClient(model="ollama/stub", max_retries=2)
     client_retry._litellm = SimpleNamespace(completion=_flaky_completion)
-    with caplog.at_level(logging.WARNING, logger="pyme_rag.llm"):
+    with caplog.at_level(logging.WARNING, logger="hybrid_rag_sql.llm"):
         out = client_retry.complete("hello")
     assert out == "Recovered response."
     assert calls["n"] == 2
@@ -339,7 +339,7 @@ def test_med09_sql_engine_retries_only_operational_error(tmp_path):
         raise FileNotFoundError("db vanished")
 
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr("pyme_rag.retrieval.sql_engine.execute_readonly", _raise_fnf)
+        mp.setattr("hybrid_rag_sql.retrieval.sql_engine.execute_readonly", _raise_fnf)
         with pytest.raises(FileNotFoundError):
             engine_fnf.query("How many rows?")
     assert llm_fnf.calls == 1
@@ -352,7 +352,7 @@ def test_med09_sql_engine_retries_only_operational_error(tmp_path):
         raise PermissionError("denied")
 
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr("pyme_rag.retrieval.sql_engine.execute_readonly", _raise_perm)
+        mp.setattr("hybrid_rag_sql.retrieval.sql_engine.execute_readonly", _raise_perm)
         with pytest.raises(PermissionError):
             engine_perm.query("How many rows?")
     assert llm_perm.calls == 1
@@ -568,7 +568,7 @@ def test_low04_cli_smoke_tests(tmp_path, monkeypatch):
     assert "ingest" in help_res.output and "ask" in help_res.output
 
     monkeypatch.setattr(settings, "storage_dir", tmp_path)
-    monkeypatch.setattr("pyme_rag.retrieval.doc_index._default_encoder", lambda _m: _HashEncoder())
+    monkeypatch.setattr("hybrid_rag_sql.retrieval.doc_index._default_encoder", lambda _m: _HashEncoder())
 
     docs_dir = tmp_path / "docs"
     docs_dir.mkdir()
@@ -582,7 +582,7 @@ def test_low04_cli_smoke_tests(tmp_path, monkeypatch):
     assert "added=1" in ing.output
 
     monkeypatch.setattr(
-        "pyme_rag.cli.PymeAssistant",
+        "hybrid_rag_sql.cli.HybridRagSqlAssistant",
         lambda doc_index: SimpleNamespace(
             ask=lambda q, mode="auto", access=None: SimpleNamespace(
                 route="docs",
@@ -600,7 +600,7 @@ def test_low04_cli_smoke_tests(tmp_path, monkeypatch):
     # eval-ragbench with omitted --output uses default path cleanly (Optional[Path] typing).
     captured_out: Dict[str, Any] = {}
     monkeypatch.setattr(
-        "pyme_rag.cli.run_ragbench_retrieval_benchmark",
+        "hybrid_rag_sql.cli.run_ragbench_retrieval_benchmark",
         lambda **kw: {
             "subset": kw["subset"],
             "split": kw["split"],
@@ -610,7 +610,7 @@ def test_low04_cli_smoke_tests(tmp_path, monkeypatch):
             "paired_tests": [],
         },
     )
-    monkeypatch.setattr("pyme_rag.cli.format_retrieval_markdown", lambda r: "# stub\n")
+    monkeypatch.setattr("hybrid_rag_sql.cli.format_retrieval_markdown", lambda r: "# stub\n")
     monkeypatch.chdir(tmp_path)
     rb_res = runner.invoke(app, ["eval-ragbench", "--subset", "techqa"])
     captured_out["code"] = rb_res.exit_code
@@ -743,7 +743,7 @@ def test_review_med1_host_path_redacted_in_sql_error_and_evidence(tmp_path):
             chunk_markdown_sections("# SLA\nGold SLA is 4 hours.", doc_id="sla.md", filename="sla.md")
         )
         llm = _CapturingLLM("Gold SLA is 4 hours [1].")
-        assistant = PymeAssistant(
+        assistant = HybridRagSqlAssistant(
             doc_index=idx,
             sql_engine=_FakeSQL(tmp_path / "missing.db", exc=win_err),
             llm_client=llm,
@@ -771,7 +771,7 @@ def test_review_med1_host_path_redacted_in_sql_error_and_evidence(tmp_path):
             chunk_markdown_sections("# Terms\nLate payment interest policy is 8%.", doc_id="t.md", filename="t.md")
         )
         llm2 = _CapturingLLM("Late payment interest policy is 8% [1].")
-        assistant2 = PymeAssistant(
+        assistant2 = HybridRagSqlAssistant(
             doc_index=idx2,
             sql_engine=_FakeSQL(tables_db, exc=win_err),
             llm_client=llm2,
@@ -797,7 +797,7 @@ def test_review_med2_compound_citations_and_punctuation_only_abstains(tmp_path):
             chunk_markdown_sections("# SLA\nGold SLA is 4 hours.", doc_id="sla.md", filename="sla.md")
         )
         llm = _CapturingLLM("[9].")
-        assistant = PymeAssistant(
+        assistant = HybridRagSqlAssistant(
             doc_index=idx,
             sql_engine=_FakeSQL(tmp_path / "missing.db", result={}),
             llm_client=llm,
@@ -928,7 +928,7 @@ def test_review_low2_sql_non_retryable_operational_errors_and_unanswerable_case(
         engine = SafeSQLEngine(db_path=db_path, llm_client=llm)
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(
-                "pyme_rag.retrieval.sql_engine.execute_readonly",
+                "hybrid_rag_sql.retrieval.sql_engine.execute_readonly",
                 lambda *a, _m=msg, **kw: (_ for _ in ()).throw(sqlite3.OperationalError(_m)),
             )
             with pytest.raises(sqlite3.OperationalError):
@@ -938,7 +938,7 @@ def test_review_low2_sql_non_retryable_operational_errors_and_unanswerable_case(
     # Case-insensitive 'UNANSWERABLE' column check abstains with 0 LLM calls.
     with HybridDocIndex(db_path=tmp_path / "docs.db", encoder=_HashEncoder()) as idx:
         llm_u = _CapturingLLM("Should not run.")
-        assistant = PymeAssistant(
+        assistant = HybridRagSqlAssistant(
             doc_index=idx,
             sql_engine=_FakeSQL(
                 db_path,

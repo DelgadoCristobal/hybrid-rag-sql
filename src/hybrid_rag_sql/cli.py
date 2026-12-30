@@ -1,4 +1,4 @@
-"""Typer CLI for pyme-rag-assistant."""
+"""Typer CLI for hybrid-rag-sql."""
 from pathlib import Path
 import re
 import subprocess
@@ -10,20 +10,20 @@ from rich.panel import Panel
 from rich.table import Table
 import typer
 
-from pyme_rag.access import AccessContext
-from pyme_rag.assistant import PymeAssistant
-from pyme_rag.config import settings
-from pyme_rag.evaluation.benchmark import (
+from hybrid_rag_sql.access import AccessContext
+from hybrid_rag_sql.assistant import HybridRagSqlAssistant
+from hybrid_rag_sql.config import settings
+from hybrid_rag_sql.evaluation.benchmark import (
     format_retrieval_markdown,
     run_qa_benchmark,
     run_retrieval_benchmark,
     verify_sql_references,
 )
-from pyme_rag.evaluation.ragbench_loader import run_ragbench_retrieval_benchmark
-from pyme_rag.ingestion.table_loader import list_tables, load_tables_from_dir
-from pyme_rag.retrieval.doc_index import HybridDocIndex
+from hybrid_rag_sql.evaluation.ragbench_loader import run_ragbench_retrieval_benchmark
+from hybrid_rag_sql.ingestion.table_loader import list_tables, load_tables_from_dir
+from hybrid_rag_sql.retrieval.doc_index import HybridDocIndex
 
-app = typer.Typer(name="pyme-rag", help="Pragmatic SMB RAG assistant (Hybrid Docs + Safe SQL).", add_completion=False)
+app = typer.Typer(name="hybrid-rag-sql", help="Pragmatic SMB RAG assistant (Hybrid Docs + Safe SQL).", add_completion=False)
 console = Console()
 _SUBSET_RE = re.compile(r"^[a-z0-9_-]+$")
 
@@ -133,7 +133,7 @@ def ask(
     """Answer a question using Hybrid Docs, Read-Only SQL, or both."""
     access = _build_access_context(tenant=tenant, department=department, roles=roles, as_of=as_of)
     with HybridDocIndex() as doc_index:
-        res = PymeAssistant(doc_index=doc_index).ask(question, mode=mode, access=access)
+        res = HybridRagSqlAssistant(doc_index=doc_index).ask(question, mode=mode, access=access)
     console.print(f"[bold magenta]Route:[/bold magenta] [bold cyan]{res.route.upper()}[/bold cyan]  |  Abstained: {res.abstained}\n")
     console.print(Panel(res.answer, title="Answer"))
 
@@ -230,7 +230,7 @@ def eval_qa(
 ) -> None:
     """Run end-to-end QA benchmark (requires LLM API key or running Ollama)."""
     with HybridDocIndex() as doc_index:
-        payload = run_qa_benchmark(questions, PymeAssistant(doc_index=doc_index), output_path=output)
+        payload = run_qa_benchmark(questions, HybridRagSqlAssistant(doc_index=doc_index), output_path=output)
     console.print(f"[green]Evaluated {payload['n_questions']} questions -> {output.resolve()}[/green]")
 
 

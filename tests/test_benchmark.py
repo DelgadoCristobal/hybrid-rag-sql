@@ -1,7 +1,7 @@
 from pathlib import Path
 
-from pyme_rag.evaluation.benchmark import compute_retrieval_metrics, verify_sql_references
-from pyme_rag.ingestion.table_loader import load_tables_from_dir
+from hybrid_rag_sql.evaluation.benchmark import compute_retrieval_metrics, verify_sql_references
+from hybrid_rag_sql.ingestion.table_loader import load_tables_from_dir
 
 ROOT = Path(__file__).resolve().parent.parent
 

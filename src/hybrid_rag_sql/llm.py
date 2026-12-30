@@ -5,7 +5,7 @@ import re
 import time
 from typing import Optional
 
-from pyme_rag.config import settings
+from hybrid_rag_sql.config import settings
 
 logger = logging.getLogger(__name__)
 

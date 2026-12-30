@@ -6,10 +6,10 @@ import sqlite3
 import time
 from typing import Any, Callable, Collection, Dict, FrozenSet, List, Optional, Tuple
 
-from pyme_rag.access import AccessContext, TableAccessPolicy
-from pyme_rag.config import settings
-from pyme_rag.ingestion.table_loader import get_schema_summary, list_tables, open_readonly_sqlite
-from pyme_rag.llm import LLMClient
+from hybrid_rag_sql.access import AccessContext, TableAccessPolicy
+from hybrid_rag_sql.config import settings
+from hybrid_rag_sql.ingestion.table_loader import get_schema_summary, list_tables, open_readonly_sqlite
+from hybrid_rag_sql.llm import LLMClient
 
 _FENCE_RE = re.compile(r"^\s*```(?:sql)?\s*(.*?)\s*```\s*$", re.IGNORECASE | re.DOTALL)
 _PROGRESS_STEP_INTERVAL = 10_000

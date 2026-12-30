@@ -13,11 +13,11 @@ import pytest
 import scipy.stats as scipy_stats
 from typer.testing import CliRunner
 
-from pyme_rag.access import AccessContext, TableAccessPolicy
-from pyme_rag.assistant import ABSTAIN_MESSAGE, PymeAssistant, route_question
-from pyme_rag.cli import app
-from pyme_rag.config import Settings, settings
-from pyme_rag.evaluation.benchmark import (
+from hybrid_rag_sql.access import AccessContext, TableAccessPolicy
+from hybrid_rag_sql.assistant import ABSTAIN_MESSAGE, HybridRagSqlAssistant, route_question
+from hybrid_rag_sql.cli import app
+from hybrid_rag_sql.config import Settings, settings
+from hybrid_rag_sql.evaluation.benchmark import (
     _doc_rank,
     _score_answer_match,
     evaluate_abstention_calibration,
@@ -28,7 +28,7 @@ from pyme_rag.evaluation.benchmark import (
     run_retrieval_benchmark,
     verify_sql_references,
 )
-from pyme_rag.evaluation.ragbench_loader import (
+from hybrid_rag_sql.evaluation.ragbench_loader import (
     _wipe_index_files,
     any_gold_rank,
     build_ragbench_retrieval_set,
@@ -37,14 +37,14 @@ from pyme_rag.evaluation.ragbench_loader import (
     run_ragbench_retrieval_benchmark,
     run_within_doc_retrieval_benchmark,
 )
-from pyme_rag.evaluation.statistics import apply_holm, compare_paired, rank_biserial_kerby
-from pyme_rag.ingestion.doc_loader import chunk_markdown_sections, load_documents_from_dir
-from pyme_rag.ingestion.table_loader import get_table_columns, load_table_file, load_tables_from_dir
-from pyme_rag.retrieval import doc_index as doc_index_mod
-from pyme_rag.retrieval import reranker as reranker_mod
-from pyme_rag.retrieval.doc_index import HybridDocIndex, compute_hybrid_confidence, tokenize_for_bm25
-from pyme_rag.retrieval.reranker import CrossEncoderReranker
-from pyme_rag.retrieval.sql_engine import SafeSQLEngine
+from hybrid_rag_sql.evaluation.statistics import apply_holm, compare_paired, rank_biserial_kerby
+from hybrid_rag_sql.ingestion.doc_loader import chunk_markdown_sections, load_documents_from_dir
+from hybrid_rag_sql.ingestion.table_loader import get_table_columns, load_table_file, load_tables_from_dir
+from hybrid_rag_sql.retrieval import doc_index as doc_index_mod
+from hybrid_rag_sql.retrieval import reranker as reranker_mod
+from hybrid_rag_sql.retrieval.doc_index import HybridDocIndex, compute_hybrid_confidence, tokenize_for_bm25
+from hybrid_rag_sql.retrieval.reranker import CrossEncoderReranker
+from hybrid_rag_sql.retrieval.sql_engine import SafeSQLEngine
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -229,7 +229,7 @@ def test_high09_ragbench_cache_hit_invalidation_and_rebuild_flag(tmp_path, monke
         captured_kwargs.update(kwargs)
         return r1
 
-    monkeypatch.setattr("pyme_rag.cli.run_ragbench_retrieval_benchmark", _fake_runner)
+    monkeypatch.setattr("hybrid_rag_sql.cli.run_ragbench_retrieval_benchmark", _fake_runner)
     runner = CliRunner()
     res = runner.invoke(
         app,
@@ -286,7 +286,7 @@ def test_high10_default_use_reranker_false_skips_ce_and_applies_rrf_floor(tmp_pa
         )
         spy_ce = _SpyReranker()
         llm = _FakeLLM()
-        assistant = PymeAssistant(
+        assistant = HybridRagSqlAssistant(
             doc_index=idx,
             reranker=spy_ce,
             sql_engine=SafeSQLEngine(db_path=tmp_path / "missing.db", llm_client=llm),
@@ -349,7 +349,7 @@ def test_high10_production_and_benchmark_share_identical_settings_and_report_flo
         def complete(self, prompt, system_prompt=None, temperature=0.0, max_tokens=512):
             return "Grounded [1]."
 
-    assistant = PymeAssistant(
+    assistant = HybridRagSqlAssistant(
         doc_index=idx,
         reranker=ce,
         sql_engine=SafeSQLEngine(db_path=tmp_path / "missing.db", llm_client=_StubLLM()),
@@ -406,7 +406,7 @@ def test_high10_production_and_benchmark_share_identical_settings_and_report_flo
 
 
 def test_med02_no_demo_literals_and_no_substring_false_positives():
-    assistant_src = (ROOT / "src" / "pyme_rag" / "assistant.py").read_text(encoding="utf-8").lower()
+    assistant_src = (ROOT / "src" / "hybrid_rag_sql" / "assistant.py").read_text(encoding="utf-8").lower()
     forbidden_demo_literals = [
         '"cm-"',
         '"net-45"',
@@ -532,7 +532,7 @@ def test_med02_router_respects_table_acl_and_semantic_tie_breaker(tmp_path):
             return "SELECT AVG(salary) FROM salaries"
 
     with HybridDocIndex(db_path=tmp_path / "docs.db", encoder=_CountingHashEncoder(dim=32)) as idx:
-        assistant = PymeAssistant(
+        assistant = HybridRagSqlAssistant(
             doc_index=idx,
             sql_engine=SafeSQLEngine(db_path=db_path, llm_client=_StubLLM(), table_policy=policy),
             llm_client=_StubLLM(),
@@ -740,8 +740,8 @@ def test_med08_verify_sql_references_passes_valid_and_cli_fails_on_tampered(tmp_
 
     # CLI eval-retrieval exits non-zero when a SQL reference diverges.
     monkeypatch.setattr(settings, "storage_dir", tmp_path)
-    monkeypatch.setattr("pyme_rag.retrieval.doc_index._default_encoder", lambda _m: _CountingHashEncoder(dim=32))
-    monkeypatch.setattr("pyme_rag.retrieval.reranker._default_reranker_encoder", lambda _m: _KeywordCrossEncoder())
+    monkeypatch.setattr("hybrid_rag_sql.retrieval.doc_index._default_encoder", lambda _m: _CountingHashEncoder(dim=32))
+    monkeypatch.setattr("hybrid_rag_sql.retrieval.reranker._default_reranker_encoder", lambda _m: _KeywordCrossEncoder())
     with HybridDocIndex(db_path=tmp_path / "docs.db", encoder=_CountingHashEncoder(dim=32)) as idx:
         idx.index_chunks(load_documents_from_dir(ROOT / "demo_data" / "docs"))
 
@@ -848,7 +848,7 @@ def test_med08_multi_extension_rank_abstention_calibration_qa_and_metadata(tmp_p
                 return "Unrelated answer [99]."
 
         mock_llm = _MockLLM()
-        assistant = PymeAssistant(
+        assistant = HybridRagSqlAssistant(
             doc_index=idx,
             sql_engine=SafeSQLEngine(db_path=tables_db, llm_client=mock_llm),
             llm_client=mock_llm,
@@ -972,7 +972,7 @@ def test_review_high1_single_channel_dense_only_and_bm25_only_do_not_falsely_abs
     assert bm25_only_conf >= cfg.abstention_min_score
     assert weak_noise_conf < cfg.abstention_min_score
 
-    # 2) End-to-end PymeAssistant.ask with strong Dense-only hit (0 BM25 overlap, cosine >= 0.9).
+    # 2) End-to-end HybridRagSqlAssistant.ask with strong Dense-only hit (0 BM25 overlap, cosine >= 0.9).
     class _SemanticSynonymEncoder:
         dim = 4
 
@@ -996,7 +996,7 @@ def test_review_high1_single_channel_dense_only_and_bm25_only_do_not_falsely_abs
         )
         # Zero BM25 hits for synonym query, yet cosine = 1.0 -> must NOT abstain.
         assert idx.search_bm25("compensation schedule") == []
-        assistant = PymeAssistant(
+        assistant = HybridRagSqlAssistant(
             doc_index=idx,
             sql_engine=SafeSQLEngine(db_path=tmp_path / "missing.db", llm_client=_StubLLM()),
             llm_client=_StubLLM(),
@@ -1006,7 +1006,7 @@ def test_review_high1_single_channel_dense_only_and_bm25_only_do_not_falsely_abs
         assert res_dense.abstained is False
         assert res_dense.citations[0]["doc_id"] == "pay.md"
 
-    # 3) End-to-end PymeAssistant.ask with strong BM25-only hit (orthogonal dense vector, cosine = 0.0).
+    # 3) End-to-end HybridRagSqlAssistant.ask with strong BM25-only hit (orthogonal dense vector, cosine = 0.0).
     class _OrthogonalDenseEncoder:
         dim = 4
 
@@ -1029,7 +1029,7 @@ def test_review_high1_single_channel_dense_only_and_bm25_only_do_not_falsely_abs
             "# Spec\nZXQ-991 titanium actuator calibration spec.", doc_id="zxq.md", filename="zxq.md"
         )
         idx.index_chunks([c for group in docs for c in group] + target)
-        assistant = PymeAssistant(
+        assistant = HybridRagSqlAssistant(
             doc_index=idx,
             sql_engine=SafeSQLEngine(db_path=tmp_path / "missing.db", llm_client=_StubLLM()),
             llm_client=_StubLLM(),

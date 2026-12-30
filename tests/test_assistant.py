@@ -1,10 +1,10 @@
 import numpy as np
 
-from pyme_rag.assistant import ABSTAIN_MESSAGE, PymeAssistant, route_question
-from pyme_rag.config import Settings
-from pyme_rag.ingestion.doc_loader import chunk_markdown_sections
-from pyme_rag.retrieval.doc_index import HybridDocIndex
-from pyme_rag.retrieval.reranker import CrossEncoderReranker
+from hybrid_rag_sql.assistant import ABSTAIN_MESSAGE, HybridRagSqlAssistant, route_question
+from hybrid_rag_sql.config import Settings
+from hybrid_rag_sql.ingestion.doc_loader import chunk_markdown_sections
+from hybrid_rag_sql.retrieval.doc_index import HybridDocIndex
+from hybrid_rag_sql.retrieval.reranker import CrossEncoderReranker
 
 
 class _StaticEncoder:
@@ -53,7 +53,7 @@ def test_assistant_abstains_when_reranker_rejects_all_candidates(tmp_path):
     idx = HybridDocIndex(db_path=tmp_path / "docs.db", encoder=_StaticEncoder())
     idx.index_chunks(chunk_markdown_sections("# Policy\nUnrelated text.", doc_id="pol", filename="pol.md"))
     llm = _FakeLLM()
-    assistant = PymeAssistant(
+    assistant = HybridRagSqlAssistant(
         doc_index=idx,
         reranker=CrossEncoderReranker(encoder=_ScoreReranker(-5.0)),
         sql_engine=_FakeSQL(tmp_path / "missing.db", {}),
@@ -70,7 +70,7 @@ def test_assistant_answers_with_citations_when_above_floor(tmp_path):
     idx = HybridDocIndex(db_path=tmp_path / "docs.db", encoder=_StaticEncoder())
     idx.index_chunks(chunk_markdown_sections("# SLA\nGold SLA is 4 hours.", doc_id="sla", filename="sla.md"))
     llm = _FakeLLM(reply="Gold SLA response is 4 hours [1].")
-    assistant = PymeAssistant(
+    assistant = HybridRagSqlAssistant(
         doc_index=idx,
         reranker=CrossEncoderReranker(encoder=_ScoreReranker(6.5)),
         sql_engine=_FakeSQL(tmp_path / "missing.db", {}),

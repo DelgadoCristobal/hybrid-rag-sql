@@ -1,4 +1,4 @@
-"""Minimal Streamlit demo UI for pyme-rag-assistant."""
+"""Minimal Streamlit demo UI for hybrid-rag-sql."""
 import logging
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
@@ -8,13 +8,13 @@ import uuid
 
 import pandas as pd
 
-from pyme_rag.access import AccessContext
-from pyme_rag.assistant import PymeAssistant
-from pyme_rag.config import settings
-from pyme_rag.ingestion.doc_loader import Chunk, SUPPORTED_DOC_EXTS, load_document, load_documents_from_dir
-from pyme_rag.ingestion.table_loader import SUPPORTED_TABLE_EXTS, list_tables, load_table_file, load_tables_from_dir
-from pyme_rag.llm import sanitize_error_text
-from pyme_rag.retrieval.doc_index import HybridDocIndex
+from hybrid_rag_sql.access import AccessContext
+from hybrid_rag_sql.assistant import HybridRagSqlAssistant
+from hybrid_rag_sql.config import settings
+from hybrid_rag_sql.ingestion.doc_loader import Chunk, SUPPORTED_DOC_EXTS, load_document, load_documents_from_dir
+from hybrid_rag_sql.ingestion.table_loader import SUPPORTED_TABLE_EXTS, list_tables, load_table_file, load_tables_from_dir
+from hybrid_rag_sql.llm import sanitize_error_text
+from hybrid_rag_sql.retrieval.doc_index import HybridDocIndex
 
 logger = logging.getLogger(__name__)
 
@@ -284,13 +284,13 @@ def render_app() -> None:
     """Render the Streamlit demo interface."""
     import streamlit as st
 
-    st.set_page_config(page_title="PYME RAG Assistant", layout="wide")
-    st.title("PYME RAG Assistant")
+    st.set_page_config(page_title="Hybrid RAG SQL Assistant", layout="wide")
+    st.title("Hybrid RAG SQL Assistant")
     st.caption("Hybrid document search (Dense + BM25 + RRF + Cross-Encoder) + read-only SQLite for tabular data.")
 
     @st.cache_resource
-    def get_assistant() -> PymeAssistant:
-        return PymeAssistant(doc_index=HybridDocIndex())
+    def get_assistant() -> HybridRagSqlAssistant:
+        return HybridRagSqlAssistant(doc_index=HybridDocIndex())
 
     assistant = get_assistant()
     session_access = AccessContext.default()

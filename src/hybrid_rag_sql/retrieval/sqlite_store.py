@@ -12,8 +12,8 @@ import unicodedata
 
 import numpy as np
 
-from pyme_rag.access import AccessContext, UNRESTRICTED_DEPARTMENTS, validate_date_window
-from pyme_rag.ingestion.doc_loader import Chunk
+from hybrid_rag_sql.access import AccessContext, UNRESTRICTED_DEPARTMENTS, validate_date_window
+from hybrid_rag_sql.ingestion.doc_loader import Chunk
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+(?:[-_][a-z0-9]+)*", re.IGNORECASE)
 _SLOT_CACHE_MAX_ENTRIES = 16
