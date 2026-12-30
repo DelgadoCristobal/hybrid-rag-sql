@@ -13,7 +13,48 @@ class DocumentStore(Protocol):
 
     def init_schema(self) -> None: ...
 
-    def upsert_chunks(self, chunks: Sequence[Chunk], vec_slots: Sequence[int]) -> int: ...
+    def get_index_meta(self) -> Dict[str, str]: ...
+
+    def validate_index_meta(
+        self,
+        *,
+        embedding_model: Optional[str] = None,
+        embedding_dim: Optional[int] = None,
+    ) -> Dict[str, str]: ...
+
+    def ensure_index_meta(
+        self,
+        *,
+        embedding_model: Optional[str] = None,
+        embedding_dim: Optional[int] = None,
+    ) -> Dict[str, str]: ...
+
+    def get_documents_state(
+        self,
+        *,
+        tenant_id: Optional[str] = None,
+    ) -> Dict[Tuple[str, str], Dict[str, Any]]: ...
+
+    def list_doc_ids_for_tenant(self, tenant_id: str) -> set[str]: ...
+
+    def update_document_acl(
+        self,
+        tenant_id: str,
+        doc_id: str,
+        *,
+        department: str = "general",
+        acl_roles: Sequence[str] = ("public",),
+        effective_from: Optional[str] = None,
+        expires_at: Optional[str] = None,
+    ) -> int: ...
+
+    def upsert_chunks(
+        self,
+        chunks: Sequence[Chunk],
+        vec_slots: Sequence[int],
+        *,
+        content_hashes: Optional[Mapping[Tuple[str, str], str]] = None,
+    ) -> int: ...
 
     def delete_by_doc_ids(self, doc_ids: Sequence[str], *, tenant_id: Optional[str] = None) -> int: ...
 

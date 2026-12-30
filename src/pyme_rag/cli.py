@@ -20,7 +20,6 @@ from pyme_rag.evaluation.benchmark import (
     verify_sql_references,
 )
 from pyme_rag.evaluation.ragbench_loader import run_ragbench_retrieval_benchmark
-from pyme_rag.ingestion.doc_loader import load_documents_from_dir
 from pyme_rag.ingestion.table_loader import list_tables, load_tables_from_dir
 from pyme_rag.retrieval.doc_index import HybridDocIndex
 
@@ -77,26 +76,39 @@ def ingest(
         "--allow-frontmatter-acl/--no-allow-frontmatter-acl",
         help="Trust Markdown YAML frontmatter ACL metadata (disabled by default).",
     ),
+    prune: bool = typer.Option(
+        False,
+        "--prune/--no-prune",
+        help="Remove indexed documents no longer present in --docs (scoped to active tenant).",
+    ),
 ) -> None:
     """Ingest documents into the hybrid SQLite index and tables into read-only SQLite."""
     parsed_roles = [r.strip() for r in roles.split(",") if r.strip()] if roles is not None else None
-    chunks = load_documents_from_dir(
-        docs_dir,
-        max_chars=settings.chunk_max_chars,
-        tenant_id=tenant,
-        department=department,
-        acl_roles=parsed_roles,
-        effective_from=effective_from,
-        expires_at=expires_at,
-        infer_department_from_folders=infer_department,
-        allow_frontmatter_acl=allow_frontmatter_acl,
-    )
     with HybridDocIndex() as doc_index:
-        n_chunks = doc_index.index_chunks(chunks)
+        report = doc_index.ingest_directory(
+            docs_dir,
+            max_chars=settings.chunk_max_chars,
+            tenant_id=tenant,
+            department=department,
+            acl_roles=parsed_roles,
+            effective_from=effective_from,
+            expires_at=expires_at,
+            infer_department_from_folders=infer_department,
+            allow_frontmatter_acl=allow_frontmatter_acl,
+            prune=prune,
+        )
         indexed_docs = doc_index.list_documents()
     table_counts = load_tables_from_dir(tables_dir, settings.tables_db_path)
 
-    console.print(Panel.fit(f"[bold green]Indexed {n_chunks} document chunks and {len(table_counts)} SQL table(s).[/bold green]"))
+    summary = (
+        f"[bold green]Ingest complete:[/bold green] "
+        f"added={report.added}, updated={report.updated}, skipped={report.skipped}, "
+        f"metadata_updated={report.metadata_updated}, pruned={report.pruned} "
+        f"({report.chunks_indexed} chunks written, {len(table_counts)} SQL table(s))."
+    )
+    console.print(Panel.fit(summary))
+    for warning in report.warnings:
+        console.print(f"  [bold yellow]WARNING[/bold yellow] {warning}")
     for doc in indexed_docs:
         console.print(f"  [cyan]DOC[/cyan]   {doc['filename']} ({doc['chunks']} chunks)")
     for tbl, nrows in table_counts.items():

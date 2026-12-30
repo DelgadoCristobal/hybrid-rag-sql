@@ -1,5 +1,6 @@
 """Section- and page-aware document loader for Markdown, TXT, PDF, and DOCX with ACL metadata."""
 from dataclasses import dataclass
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -305,6 +306,172 @@ def _has_symlink_component(path: Path, root: Path) -> bool:
     return False
 
 
+@dataclass(frozen=True)
+class DiscoveredDocument:
+    """File candidate with resolved ACL metadata and content SHA-256 for incremental ingestion."""
+
+    path: Path
+    doc_id: str
+    display_name: str
+    tenant_id: str
+    department: str
+    acl_roles: Tuple[str, ...]
+    effective_from: Optional[str]
+    expires_at: Optional[str]
+    content_sha256: str
+    default_metadata: Dict[str, Any]
+    manifest_metadata: Dict[str, Any]
+
+
+def _sha256_file_bytes(path: Path) -> str:
+    hasher = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            block = fh.read(65_536)
+            if not block:
+                break
+            hasher.update(block)
+    return hasher.hexdigest()
+
+
+def resolve_document_metadata_and_hash(
+    path: Path,
+    *,
+    tenant_id: Optional[str] = None,
+    department: Optional[str] = None,
+    acl_roles: Optional[Sequence[str]] = None,
+    effective_from: Optional[str] = None,
+    expires_at: Optional[str] = None,
+    default_metadata: Optional[Dict[str, Any]] = None,
+    manifest_metadata: Optional[Dict[str, Any]] = None,
+    allow_frontmatter_acl: bool = False,
+) -> Tuple[Dict[str, Any], str]:
+    """Resolve effective ACL metadata and content SHA-256 without invoking heavy binary parsers."""
+    file_path = Path(path)
+    if not file_path.exists():
+        raise FileNotFoundError(f"Document not found: {file_path}")
+
+    suffix = file_path.suffix.lower()
+    if suffix not in SUPPORTED_DOC_EXTS:
+        raise ValueError(f"Unsupported document extension '{suffix}' for {file_path.name}")
+
+    meta: Dict[str, Any] = {
+        "tenant_id": "default",
+        "department": "general",
+        "acl_roles": ("public",),
+        "effective_from": None,
+        "expires_at": None,
+    }
+    if default_metadata:
+        meta.update(default_metadata)
+
+    if suffix in {".md", ".markdown"}:
+        raw_text = file_path.read_text(encoding="utf-8", errors="replace")
+        fm_match = _FRONTMATTER_RE.match(raw_text)
+        if fm_match:
+            if allow_frontmatter_acl:
+                fm_meta, body = parse_markdown_frontmatter(raw_text)
+                meta.update(fm_meta)
+            else:
+                body = raw_text[fm_match.end() :]
+        else:
+            body = raw_text
+        content_sha256 = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    else:
+        content_sha256 = _sha256_file_bytes(file_path)
+
+    if manifest_metadata:
+        meta.update(manifest_metadata)
+    if tenant_id is not None:
+        meta["tenant_id"] = _require_non_empty_tenant(tenant_id)
+    if department is not None:
+        meta["department"] = str(department).strip().lower() or "general"
+    if acl_roles is not None:
+        meta["acl_roles"] = _normalize_roles(acl_roles)
+    if effective_from is not None:
+        meta["effective_from"] = validate_iso_date(effective_from, field_name="effective_from")
+    if expires_at is not None:
+        meta["expires_at"] = validate_iso_date(expires_at, field_name="expires_at")
+
+    eff_from, eff_exp = validate_date_window(meta["effective_from"], meta["expires_at"])
+    meta["effective_from"] = eff_from
+    meta["expires_at"] = eff_exp
+    meta["tenant_id"] = _require_non_empty_tenant(meta["tenant_id"])
+    meta["department"] = str(meta["department"] or "general").strip().lower() or "general"
+    meta["acl_roles"] = tuple(sorted(_normalize_roles(meta["acl_roles"])))
+    return meta, content_sha256
+
+
+def discover_documents_in_dir(
+    directory: Path,
+    *,
+    tenant_id: Optional[str] = None,
+    department: Optional[str] = None,
+    acl_roles: Optional[Sequence[str]] = None,
+    effective_from: Optional[str] = None,
+    expires_at: Optional[str] = None,
+    infer_department_from_folders: bool = False,
+    allow_frontmatter_acl: bool = False,
+) -> List[DiscoveredDocument]:
+    """Discover supported documents in deterministic sorted order with resolved ACLs and SHA-256."""
+    base = Path(directory)
+    if not base.exists():
+        return []
+    resolved_base = base.resolve()
+    manifest = _load_acl_manifest(base)
+    candidates = sorted(
+        (
+            path
+            for path in base.rglob("*")
+            if not _has_symlink_component(path, base)
+            and path.is_file()
+            and path.resolve().is_relative_to(resolved_base)
+            and path.suffix.lower() in SUPPORTED_DOC_EXTS
+        ),
+        key=lambda p: p.relative_to(base).as_posix(),
+    )
+    discovered: List[DiscoveredDocument] = []
+    for path in candidates:
+        rel_path = path.relative_to(base)
+        rel_id = rel_path.as_posix()
+
+        folder_defaults: Dict[str, Any] = {}
+        if infer_department_from_folders and len(rel_path.parts) > 1:
+            inferred_dept = rel_path.parts[0].strip().lower()
+            if inferred_dept:
+                folder_defaults["department"] = inferred_dept
+                folder_defaults["acl_roles"] = (inferred_dept,)
+
+        manifest_meta = _resolve_manifest_meta(rel_id, manifest)
+        meta, content_sha256 = resolve_document_metadata_and_hash(
+            path,
+            tenant_id=tenant_id,
+            department=department,
+            acl_roles=acl_roles,
+            effective_from=effective_from,
+            expires_at=expires_at,
+            default_metadata=folder_defaults,
+            manifest_metadata=manifest_meta,
+            allow_frontmatter_acl=allow_frontmatter_acl,
+        )
+        discovered.append(
+            DiscoveredDocument(
+                path=path,
+                doc_id=rel_id,
+                display_name=rel_id,
+                tenant_id=meta["tenant_id"],
+                department=meta["department"],
+                acl_roles=meta["acl_roles"],
+                effective_from=meta["effective_from"],
+                expires_at=meta["expires_at"],
+                content_sha256=content_sha256,
+                default_metadata=folder_defaults,
+                manifest_metadata=manifest_meta,
+            )
+        )
+    return discovered
+
+
 def load_document(
     path: Path,
     max_chars: int = 500,
@@ -319,6 +486,7 @@ def load_document(
     default_metadata: Optional[Dict[str, Any]] = None,
     manifest_metadata: Optional[Dict[str, Any]] = None,
     allow_frontmatter_acl: bool = False,
+    warnings: Optional[List[str]] = None,
 ) -> List[Chunk]:
     """Parse a single .md, .txt, .pdf, or .docx file into provenance- and ACL-tagged chunks.
 

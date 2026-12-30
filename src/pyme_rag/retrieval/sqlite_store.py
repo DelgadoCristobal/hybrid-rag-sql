@@ -1,6 +1,8 @@
 """SQLite WAL + FTS5 document store with fail-closed ACL and date-validity pre-filtering."""
 from collections import OrderedDict
 from contextlib import closing
+import hashlib
+import json
 from pathlib import Path
 import re
 import sqlite3
@@ -10,7 +12,7 @@ import unicodedata
 
 import numpy as np
 
-from pyme_rag.access import AccessContext, UNRESTRICTED_DEPARTMENTS
+from pyme_rag.access import AccessContext, UNRESTRICTED_DEPARTMENTS, validate_date_window
 from pyme_rag.ingestion.doc_loader import Chunk
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+(?:[-_][a-z0-9]+)*", re.IGNORECASE)
@@ -125,6 +127,16 @@ def _has_global_chunk_id_unique(conn: sqlite3.Connection) -> bool:
     return False
 
 
+def compute_chunks_sha256(doc_chunks: Sequence[Chunk]) -> str:
+    """Compute a deterministic SHA-256 content hash for a document's chunks."""
+    hasher = hashlib.sha256()
+    for chunk in sorted(doc_chunks, key=lambda c: (c.chunk_index, c.chunk_id)):
+        hasher.update(f"{chunk.chunk_index}\0{chunk.page}\0{chunk.section}\0".encode("utf-8"))
+        hasher.update(chunk.text.encode("utf-8"))
+        hasher.update(b"\x1e")
+    return hasher.hexdigest()
+
+
 class SQLiteDocumentStore:
     """SQLite WAL + external-content FTS5 document store with tenant-scoped ACL pre-filtering."""
 
@@ -150,7 +162,41 @@ class SQLiteDocumentStore:
             self._conn = conn
         return self._conn
 
+    def _create_chunk_indexes(self, conn: sqlite3.Connection) -> None:
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_chunks_doc_id ON chunks(doc_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_chunks_tenant_doc ON chunks(tenant_id, doc_id)")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_chunks_acl_dates "
+            "ON chunks(tenant_id, department, effective_from, expires_at, vec_slot)"
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_chunks_vec_slot ON chunks(vec_slot)")
+
     def _create_v2_schema(self, conn: sqlite3.Connection) -> None:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS index_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS documents (
+                tenant_id TEXT NOT NULL DEFAULT 'default',
+                doc_id TEXT NOT NULL,
+                source_path TEXT NOT NULL DEFAULT '',
+                filename TEXT NOT NULL DEFAULT '',
+                content_sha256 TEXT NOT NULL,
+                department TEXT NOT NULL DEFAULT 'general',
+                acl_roles TEXT NOT NULL DEFAULT '["public"]',
+                effective_from TEXT,
+                expires_at TEXT,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                PRIMARY KEY (tenant_id, doc_id)
+            )
+            """
+        )
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS chunks (
@@ -172,13 +218,7 @@ class SQLiteDocumentStore:
             )
             """
         )
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_chunks_doc_id ON chunks(doc_id)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_chunks_tenant_doc ON chunks(tenant_id, doc_id)")
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_chunks_acl_dates "
-            "ON chunks(tenant_id, department, effective_from, expires_at, vec_slot)"
-        )
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_chunks_vec_slot ON chunks(vec_slot)")
+        self._create_chunk_indexes(conn)
 
         conn.execute(
             """
@@ -268,6 +308,7 @@ class SQLiteDocumentStore:
                 )
 
             conn.execute("DROP TABLE chunks_legacy_v1")
+            self._create_chunk_indexes(conn)
 
     def _migrate_global_unique_v2(self, conn: sqlite3.Connection) -> None:
         """Rebuild a pre-fix v2 chunks table replacing global UNIQUE(chunk_id) with UNIQUE(tenant_id, chunk_id)."""
@@ -305,6 +346,7 @@ class SQLiteDocumentStore:
                     saved_acls,
                 )
             conn.execute("DROP TABLE chunks_legacy_v2")
+            self._create_chunk_indexes(conn)
 
     def init_schema(self) -> None:
         with self._lock:
@@ -365,6 +407,213 @@ class SQLiteDocumentStore:
                 if cols and not fts_existed:
                     conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES ('rebuild')")
 
+    def get_index_meta(self) -> Dict[str, str]:
+        """Return all key/value metadata rows stored in `index_meta`."""
+        with self._lock:
+            conn = self._get_conn()
+            with closing(conn.execute("SELECT key, value FROM index_meta")) as cur:
+                return {str(k): str(v) for k, v in cur.fetchall()}
+
+    def validate_index_meta(
+        self,
+        *,
+        embedding_model: Optional[str] = None,
+        embedding_dim: Optional[int] = None,
+    ) -> Dict[str, str]:
+        """Fail-fast guard checking supplied embedding model/dim against stored `index_meta` without mutating."""
+        meta = self.get_index_meta()
+        if embedding_model is not None:
+            clean_model = str(embedding_model).strip()
+            if not clean_model:
+                raise ValueError("embedding_model must be a non-empty string.")
+            stored_model = meta.get("embedding_model")
+            if stored_model is not None and stored_model != clean_model:
+                raise ValueError(
+                    f"Embedding model mismatch: index uses '{stored_model}', got '{clean_model}'."
+                )
+        if embedding_dim is not None:
+            clean_dim = int(embedding_dim)
+            if clean_dim <= 0:
+                raise ValueError("embedding_dim must be a positive integer.")
+            stored_dim_raw = meta.get("embedding_dim")
+            if stored_dim_raw is not None and int(stored_dim_raw) != clean_dim:
+                raise ValueError(
+                    f"Embedding dimension mismatch: index uses {stored_dim_raw}, got {clean_dim}."
+                )
+        return meta
+
+    def ensure_index_meta(
+        self,
+        *,
+        embedding_model: Optional[str] = None,
+        embedding_dim: Optional[int] = None,
+    ) -> Dict[str, str]:
+        """Validate embedding model/dim against `index_meta` and record any unset values atomically."""
+        with self._lock:
+            conn = self._get_conn()
+            with conn:
+                with closing(conn.execute("SELECT key, value FROM index_meta")) as cur:
+                    meta = {str(k): str(v) for k, v in cur.fetchall()}
+
+                if embedding_model is not None:
+                    clean_model = str(embedding_model).strip()
+                    if not clean_model:
+                        raise ValueError("embedding_model must be a non-empty string.")
+                    stored_model = meta.get("embedding_model")
+                    if stored_model is not None and stored_model != clean_model:
+                        raise ValueError(
+                            f"Embedding model mismatch: index uses '{stored_model}', got '{clean_model}'."
+                        )
+                    if stored_model is None:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO index_meta (key, value) VALUES ('embedding_model', ?)",
+                            (clean_model,),
+                        )
+                        meta["embedding_model"] = clean_model
+
+                if embedding_dim is not None:
+                    clean_dim = int(embedding_dim)
+                    if clean_dim <= 0:
+                        raise ValueError("embedding_dim must be a positive integer.")
+                    stored_dim_raw = meta.get("embedding_dim")
+                    if stored_dim_raw is not None and int(stored_dim_raw) != clean_dim:
+                        raise ValueError(
+                            f"Embedding dimension mismatch: index uses {stored_dim_raw}, got {clean_dim}."
+                        )
+                    if stored_dim_raw is None:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO index_meta (key, value) VALUES ('embedding_dim', ?)",
+                            (str(clean_dim),),
+                        )
+                        meta["embedding_dim"] = str(clean_dim)
+                return meta
+
+    def get_documents_state(
+        self,
+        *,
+        tenant_id: Optional[str] = None,
+    ) -> Dict[Tuple[str, str], Dict[str, Any]]:
+        """Return stored per-(tenant_id, doc_id) hash and ACL metadata from the `documents` table."""
+        with self._lock:
+            conn = self._get_conn()
+            if tenant_id is not None:
+                scoped = str(tenant_id).strip()
+                if not scoped:
+                    raise ValueError("tenant_id must be a non-empty string when specified.")
+                sql = (
+                    "SELECT tenant_id, doc_id, source_path, filename, content_sha256, "
+                    "department, acl_roles, effective_from, expires_at "
+                    "FROM documents WHERE tenant_id = ?"
+                )
+                params: Tuple[Any, ...] = (scoped,)
+            else:
+                sql = (
+                    "SELECT tenant_id, doc_id, source_path, filename, content_sha256, "
+                    "department, acl_roles, effective_from, expires_at FROM documents"
+                )
+                params = ()
+            with closing(conn.execute(sql, params)) as cur:
+                rows = cur.fetchall()
+
+        state: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        for row in rows:
+            raw_roles = row[6]
+            try:
+                parsed_roles = json.loads(raw_roles) if raw_roles else []
+            except (TypeError, json.JSONDecodeError):
+                parsed_roles = []
+            norm_roles = tuple(sorted({str(r).strip().lower() for r in parsed_roles if str(r).strip()}))
+            state[(str(row[0]), str(row[1]))] = {
+                "tenant_id": str(row[0]),
+                "doc_id": str(row[1]),
+                "source_path": str(row[2]),
+                "filename": str(row[3]),
+                "content_sha256": str(row[4]),
+                "department": str(row[5]),
+                "acl_roles": norm_roles,
+                "effective_from": row[7],
+                "expires_at": row[8],
+            }
+        return state
+
+    def list_doc_ids_for_tenant(self, tenant_id: str) -> set[str]:
+        """Return all doc_ids present in either `documents` or `chunks` for a single tenant."""
+        scoped = str(tenant_id or "").strip()
+        if not scoped:
+            raise ValueError("tenant_id must be a non-empty string.")
+        with self._lock:
+            conn = self._get_conn()
+            with closing(
+                conn.execute(
+                    """
+                    SELECT doc_id FROM documents WHERE tenant_id = ?
+                    UNION
+                    SELECT DISTINCT doc_id FROM chunks WHERE tenant_id = ?
+                    """,
+                    (scoped, scoped),
+                )
+            ) as cur:
+                return {str(r[0]) for r in cur.fetchall()}
+
+    def update_document_acl(
+        self,
+        tenant_id: str,
+        doc_id: str,
+        *,
+        department: str = "general",
+        acl_roles: Sequence[str] = ("public",),
+        effective_from: Optional[str] = None,
+        expires_at: Optional[str] = None,
+    ) -> int:
+        """Atomically update ACL and validity metadata in `documents`, `chunks`, and `chunk_acls` without re-encoding."""
+        scoped_tenant = str(tenant_id or "").strip()
+        if not scoped_tenant:
+            raise ValueError("tenant_id must be a non-empty string.")
+        eff_dept = str(department or "general").strip().lower() or "general"
+        eff_roles = sorted({str(r).strip().lower() for r in acl_roles if str(r).strip()})
+        eff_from, eff_exp = validate_date_window(effective_from, expires_at)
+        roles_json = json.dumps(eff_roles)
+
+        with self._lock:
+            conn = self._get_conn()
+            with conn:
+                conn.execute(
+                    """
+                    UPDATE documents
+                    SET department = ?, acl_roles = ?, effective_from = ?, expires_at = ?,
+                        updated_at = datetime('now')
+                    WHERE tenant_id = ? AND doc_id = ?
+                    """,
+                    (eff_dept, roles_json, eff_from, eff_exp, scoped_tenant, doc_id),
+                )
+                conn.execute(
+                    """
+                    UPDATE chunks
+                    SET department = ?, effective_from = ?, expires_at = ?
+                    WHERE tenant_id = ? AND doc_id = ?
+                    """,
+                    (eff_dept, eff_from, eff_exp, scoped_tenant, doc_id),
+                )
+                with closing(
+                    conn.execute(
+                        "SELECT id FROM chunks WHERE tenant_id = ? AND doc_id = ?",
+                        (scoped_tenant, doc_id),
+                    )
+                ) as cur:
+                    rowids = [int(r[0]) for r in cur.fetchall()]
+
+                if rowids:
+                    placeholders = ",".join("?" for _ in rowids)
+                    conn.execute(f"DELETE FROM chunk_acls WHERE chunk_rowid IN ({placeholders})", rowids)
+                    if eff_roles:
+                        conn.executemany(
+                            "INSERT OR IGNORE INTO chunk_acls (chunk_rowid, role) VALUES (?, ?)",
+                            [(rid, role) for rid in rowids for role in eff_roles],
+                        )
+            self._mutation_seq += 1
+            self._slot_cache.clear()
+            return len(rowids)
+
     def delete_by_doc_ids(self, doc_ids: Sequence[str], *, tenant_id: Optional[str] = None) -> int:
         if not doc_ids:
             return 0
@@ -383,14 +632,25 @@ class SQLiteDocumentStore:
                         "DELETE FROM chunks WHERE tenant_id = ? AND doc_id = ?",
                         [(scoped_tenant, d) for d in unique_ids],
                     )
+                    conn.executemany(
+                        "DELETE FROM documents WHERE tenant_id = ? AND doc_id = ?",
+                        [(scoped_tenant, d) for d in unique_ids],
+                    )
                 else:
                     cur = conn.executemany("DELETE FROM chunks WHERE doc_id = ?", [(d,) for d in unique_ids])
+                    conn.executemany("DELETE FROM documents WHERE doc_id = ?", [(d,) for d in unique_ids])
                 self._mutation_seq += 1
                 self._slot_cache.clear()
                 return int(cur.rowcount if cur.rowcount != -1 else 0)
 
-    def upsert_chunks(self, chunks: Sequence[Chunk], vec_slots: Sequence[int]) -> int:
-        """Idempotently replace chunks scoped by (tenant_id, doc_id) and sync ACL + FTS5 tables."""
+    def upsert_chunks(
+        self,
+        chunks: Sequence[Chunk],
+        vec_slots: Sequence[int],
+        *,
+        content_hashes: Optional[Mapping[Tuple[str, str], str]] = None,
+    ) -> int:
+        """Idempotently replace chunks scoped by (tenant_id, doc_id) and sync `documents`, ACL, and FTS5 tables."""
         if not chunks:
             return 0
         if len(chunks) != len(vec_slots):
@@ -398,7 +658,7 @@ class SQLiteDocumentStore:
 
         seen_keys: set[Tuple[str, str]] = set()
         duplicate_keys: List[str] = []
-        tenant_docs_set: set[Tuple[str, str]] = set()
+        grouped_chunks: Dict[Tuple[str, str], List[Chunk]] = {}
         normalized_tenants: List[str] = []
 
         for chunk in chunks:
@@ -411,13 +671,13 @@ class SQLiteDocumentStore:
                 duplicate_keys.append(f"{tenant_id}:{chunk.chunk_id}")
             else:
                 seen_keys.add(key)
-            tenant_docs_set.add((tenant_id, chunk.doc_id))
+            grouped_chunks.setdefault((tenant_id, chunk.doc_id), []).append(chunk)
 
         if duplicate_keys:
             sample = ", ".join(sorted(set(duplicate_keys))[:5])
             raise ValueError(f"Duplicate chunk_id(s) detected in batch: {sample}")
 
-        tenant_docs = sorted(tenant_docs_set)
+        tenant_docs = sorted(grouped_chunks.keys())
         with self._lock:
             conn = self._get_conn()
             with conn:
@@ -464,6 +724,57 @@ class SQLiteDocumentStore:
                     cur.executemany(
                         "INSERT OR IGNORE INTO chunk_acls (chunk_rowid, role) VALUES (?, ?)",
                         acl_rows,
+                    )
+
+                doc_rows: List[Tuple[Any, ...]] = []
+                for doc_key in tenant_docs:
+                    doc_chunks = grouped_chunks[doc_key]
+                    first = doc_chunks[0]
+                    t_id, d_id = doc_key
+                    source_path = getattr(first, "source_path", "") or first.filename
+                    department = (getattr(first, "department", "general") or "general").strip().lower()
+                    raw_roles = getattr(first, "acl_roles", ("public",))
+                    roles_json = json.dumps(sorted({str(r).strip().lower() for r in raw_roles if str(r).strip()}))
+                    effective_from = getattr(first, "effective_from", None)
+                    expires_at = getattr(first, "expires_at", None)
+                    sha = (
+                        content_hashes[doc_key]
+                        if content_hashes is not None and doc_key in content_hashes
+                        else compute_chunks_sha256(doc_chunks)
+                    )
+                    doc_rows.append(
+                        (
+                            t_id,
+                            d_id,
+                            source_path,
+                            first.filename,
+                            sha,
+                            department,
+                            roles_json,
+                            effective_from,
+                            expires_at,
+                        )
+                    )
+
+                if doc_rows:
+                    cur.executemany(
+                        """
+                        INSERT INTO documents (
+                            tenant_id, doc_id, source_path, filename, content_sha256,
+                            department, acl_roles, effective_from, expires_at, updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+                        ON CONFLICT(tenant_id, doc_id) DO UPDATE SET
+                            source_path = excluded.source_path,
+                            filename = excluded.filename,
+                            content_sha256 = excluded.content_sha256,
+                            department = excluded.department,
+                            acl_roles = excluded.acl_roles,
+                            effective_from = excluded.effective_from,
+                            expires_at = excluded.expires_at,
+                            updated_at = datetime('now')
+                        """,
+                        doc_rows,
                     )
                 cur.close()
             self._mutation_seq += 1

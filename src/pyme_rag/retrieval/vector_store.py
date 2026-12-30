@@ -188,6 +188,10 @@ class MemmapVectorStore:
                         block = np.ascontiguousarray(mm[batch_slots], dtype=np.float16)
                         fh.write(block.tobytes())
                     fh.flush()
+
+                # CRITICAL on Windows: close the active memmap handle BEFORE replacing the backing file.
+                self._close_mmap()
+                os.replace(tmp_vec, self.vectors_path)
             except Exception:
                 if tmp_vec.exists():
                     try:
@@ -196,9 +200,6 @@ class MemmapVectorStore:
                         pass
                 raise
 
-            # CRITICAL on Windows: close the active memmap handle BEFORE replacing the backing file.
-            self._close_mmap()
-            os.replace(tmp_vec, self.vectors_path)
             self._count = len(unique_valid)
             self._write_meta()
             return {old_slot: new_slot for new_slot, old_slot in enumerate(unique_valid)}

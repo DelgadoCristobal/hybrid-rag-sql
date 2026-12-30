@@ -1,20 +1,61 @@
 """Disk-backed hybrid document index: Memmap float16 Dense + SQLite FTS5 BM25 + RRF."""
+from dataclasses import dataclass, field
 from pathlib import Path
 import threading
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
 from pyme_rag.access import AccessContext
 from pyme_rag.config import settings
-from pyme_rag.ingestion.doc_loader import Chunk
+from pyme_rag.ingestion.doc_loader import (
+    Chunk,
+    discover_documents_in_dir,
+    load_document,
+)
 from pyme_rag.retrieval.ports import DocumentStore, VectorStore
-from pyme_rag.retrieval.sqlite_store import SQLiteDocumentStore, fold_diacritics, tokenize_for_bm25
+from pyme_rag.retrieval.sqlite_store import (
+    SQLiteDocumentStore,
+    compute_chunks_sha256,
+    fold_diacritics,
+    tokenize_for_bm25,
+)
 from pyme_rag.retrieval.vector_store import MemmapVectorStore, normalize_rows_f32
 
 _ENCODER_CACHE: Dict[str, Any] = {}
 _ENCODER_CACHE_LOCK = threading.Lock()
 _fold_diacritics = fold_diacritics
+
+
+@dataclass
+class IngestReport:
+    """Summary of an incremental document ingestion run."""
+
+    added: int = 0
+    updated: int = 0
+    skipped: int = 0
+    metadata_updated: int = 0
+    pruned: int = 0
+    warnings: List[str] = field(default_factory=list)
+    chunks_indexed: int = 0
+
+
+def _detect_encoder_dim(encoder: Any) -> Optional[int]:
+    """Best-effort inspection of an already-instantiated encoder's embedding dimension without encoding."""
+    if encoder is None:
+        return None
+    dim_fn = getattr(encoder, "get_sentence_embedding_dimension", None)
+    if callable(dim_fn):
+        try:
+            val = dim_fn()
+            if isinstance(val, int) and val > 0:
+                return val
+        except Exception:
+            pass
+    raw_dim = getattr(encoder, "dim", None)
+    if isinstance(raw_dim, int) and raw_dim > 0:
+        return raw_dim
+    return None
 
 
 def _default_encoder(model_name: str):
@@ -78,13 +119,31 @@ class HybridDocIndex:
         self._vector_store: VectorStore = (
             vector_store if vector_store is not None else MemmapVectorStore(self.db_path)
         )
-        self._doc_store: DocumentStore = (
-            document_store
-            if document_store is not None
-            else SQLiteDocumentStore(
-                self.db_path,
-                legacy_embedding_migrator=self._vector_store.append_vectors,
+        try:
+            self._doc_store: DocumentStore = (
+                document_store
+                if document_store is not None
+                else SQLiteDocumentStore(
+                    self.db_path,
+                    legacy_embedding_migrator=self._vector_store.append_vectors,
+                )
             )
+            self._validate_open_meta()
+        except Exception:
+            self.close()
+            raise
+
+    def _validate_open_meta(self) -> None:
+        encoder_dim = _detect_encoder_dim(self._encoder)
+        vec_dim = self._vector_store.dim if self._vector_store.dim > 0 else None
+        if encoder_dim is not None and vec_dim is not None and encoder_dim != vec_dim:
+            raise ValueError(
+                f"Embedding dimension mismatch: vector store uses {vec_dim}, got encoder dim {encoder_dim}."
+            )
+        check_dim = encoder_dim if encoder_dim is not None else vec_dim
+        self._doc_store.validate_index_meta(
+            embedding_model=self.embedding_model,
+            embedding_dim=check_dim,
         )
 
     @property
@@ -112,13 +171,18 @@ class HybridDocIndex:
         chunks: List[Chunk],
         *,
         embeddings: Optional[np.ndarray] = None,
+        batch_size: int = 64,
+        content_hashes: Optional[Mapping[Tuple[str, str], str]] = None,
     ) -> int:
-        """Idempotently replace chunks scoped by (tenant_id, doc_id)."""
+        """Idempotently replace chunks scoped by (tenant_id, doc_id) using whole-document batching."""
         if not chunks:
             return 0
-        seen_keys: set[tuple[str, str]] = set()
+        eff_batch_size = max(1, int(batch_size))
+
+        seen_keys: set[Tuple[str, str]] = set()
         duplicate_ids: List[str] = []
-        for chunk in chunks:
+        doc_groups: Dict[Tuple[str, str], List[int]] = {}
+        for pos, chunk in enumerate(chunks):
             tenant = str(getattr(chunk, "tenant_id", "default") or "").strip()
             if not tenant:
                 raise ValueError("Chunk tenant_id must be a non-empty string.")
@@ -127,22 +191,296 @@ class HybridDocIndex:
                 duplicate_ids.append(f"{tenant}:{chunk.chunk_id}")
             else:
                 seen_keys.add(key)
+            doc_groups.setdefault((tenant, chunk.doc_id), []).append(pos)
+
         if duplicate_ids:
             sample = ", ".join(sorted(set(duplicate_ids))[:5])
             raise ValueError(f"Duplicate chunk_id(s) detected in batch: {sample}")
 
+        precomputed: Optional[np.ndarray] = None
         if embeddings is not None:
-            embs = _normalize_rows(np.asarray(embeddings, dtype=np.float32))
-            if embs.shape[0] != len(chunks):
+            precomputed = _normalize_rows(np.asarray(embeddings, dtype=np.float32))
+            if precomputed.shape[0] != len(chunks):
                 raise ValueError(
-                    f"Precomputed embeddings count ({embs.shape[0]}) does not match chunks count ({len(chunks)})."
+                    f"Precomputed embeddings count ({precomputed.shape[0]}) does not match chunks count ({len(chunks)})."
                 )
-        else:
-            embs = self._encode([c.text for c in chunks])
+
+        # Pack whole documents into batches so a single document is never split across upserts.
+        batches: List[List[Tuple[Tuple[str, str], List[int]]]] = []
+        cur_batch: List[Tuple[Tuple[str, str], List[int]]] = []
+        cur_size = 0
+        for doc_key, indices in doc_groups.items():
+            doc_len = len(indices)
+            if cur_batch and cur_size + doc_len > eff_batch_size:
+                batches.append(cur_batch)
+                cur_batch = []
+                cur_size = 0
+            cur_batch.append((doc_key, indices))
+            cur_size += doc_len
+        if cur_batch:
+            batches.append(cur_batch)
+
+        total_indexed = 0
+        with self._lock:
+            self._doc_store.validate_index_meta(
+                embedding_model=self.embedding_model,
+                embedding_dim=int(precomputed.shape[1]) if precomputed is not None else _detect_encoder_dim(self._encoder),
+            )
+            for batch in batches:
+                batch_indices = [pos for _, idxs in batch for pos in idxs]
+                batch_chunks = [chunks[pos] for pos in batch_indices]
+                if precomputed is not None:
+                    embs = precomputed[batch_indices]
+                else:
+                    embs = self._encode([c.text for c in batch_chunks])
+
+                dim = int(embs.shape[1])
+                if self._vector_store.dim > 0 and self._vector_store.dim != dim:
+                    raise ValueError(
+                        f"Embedding dimension mismatch: vector store uses {self._vector_store.dim}, got {dim}."
+                    )
+                self._doc_store.ensure_index_meta(
+                    embedding_model=self.embedding_model,
+                    embedding_dim=dim,
+                )
+                batch_hashes = (
+                    {doc_key: content_hashes[doc_key] for doc_key, _ in batch if doc_key in content_hashes}
+                    if content_hashes is not None
+                    else None
+                )
+                slots = self._vector_store.append_vectors(embs)
+                total_indexed += self._doc_store.upsert_chunks(
+                    batch_chunks,
+                    slots,
+                    content_hashes=batch_hashes,
+                )
+        return total_indexed
+
+    def ingest_chunks(
+        self,
+        chunks: Sequence[Chunk],
+        *,
+        content_hashes: Optional[Mapping[Tuple[str, str], str]] = None,
+        prune: bool = False,
+        tenant_id: Optional[str] = None,
+        batch_size: int = 64,
+    ) -> IngestReport:
+        """Incrementally ingest pre-built chunks using SHA-256 content hashes and ACL metadata diffs."""
+        report = IngestReport()
+        grouped: Dict[Tuple[str, str], List[Chunk]] = {}
+        for chunk in chunks:
+            t_id = str(getattr(chunk, "tenant_id", "default") or "").strip()
+            if not t_id:
+                raise ValueError("Chunk tenant_id must be a non-empty string.")
+            grouped.setdefault((t_id, chunk.doc_id), []).append(chunk)
+
+        scoped_override: Optional[str] = None
+        if tenant_id is not None:
+            scoped_override = str(tenant_id).strip()
+            if not scoped_override:
+                raise ValueError("tenant_id must be a non-empty string when specified.")
 
         with self._lock:
-            slots = self._vector_store.append_vectors(embs)
-            return self._doc_store.upsert_chunks(chunks, slots)
+            self._doc_store.validate_index_meta(
+                embedding_model=self.embedding_model,
+                embedding_dim=_detect_encoder_dim(self._encoder),
+            )
+            existing = self._doc_store.get_documents_state()
+            seen_by_tenant: Dict[str, set[str]] = {}
+            if scoped_override is not None:
+                seen_by_tenant.setdefault(scoped_override, set())
+
+            queued_chunks: List[Chunk] = []
+            queued_hashes: Dict[Tuple[str, str], str] = {}
+
+            for doc_key, doc_chunks in grouped.items():
+                t_id, d_id = doc_key
+                seen_by_tenant.setdefault(t_id, set()).add(d_id)
+                first = doc_chunks[0]
+                eff_dept = str(getattr(first, "department", "general") or "general").strip().lower() or "general"
+                eff_roles = tuple(
+                    sorted({str(r).strip().lower() for r in getattr(first, "acl_roles", ("public",)) if str(r).strip()})
+                )
+                eff_from = getattr(first, "effective_from", None)
+                eff_exp = getattr(first, "expires_at", None)
+                sha = (
+                    content_hashes[doc_key]
+                    if content_hashes is not None and doc_key in content_hashes
+                    else compute_chunks_sha256(doc_chunks)
+                )
+
+                prev = existing.get(doc_key)
+                if prev is not None and prev["content_sha256"] == sha:
+                    prev_acl = (prev["department"], prev["acl_roles"], prev["effective_from"], prev["expires_at"])
+                    cur_acl = (eff_dept, eff_roles, eff_from, eff_exp)
+                    if prev_acl == cur_acl:
+                        report.skipped += 1
+                    else:
+                        self._doc_store.update_document_acl(
+                            t_id,
+                            d_id,
+                            department=eff_dept,
+                            acl_roles=eff_roles,
+                            effective_from=eff_from,
+                            expires_at=eff_exp,
+                        )
+                        report.metadata_updated += 1
+                else:
+                    queued_chunks.extend(doc_chunks)
+                    queued_hashes[doc_key] = sha
+                    if prev is not None:
+                        report.updated += 1
+                    else:
+                        report.added += 1
+
+            if queued_chunks:
+                report.chunks_indexed = self.index_chunks(
+                    queued_chunks,
+                    batch_size=batch_size,
+                    content_hashes=queued_hashes,
+                )
+
+            if prune:
+                if scoped_override is not None:
+                    active_tenants = {scoped_override}
+                elif seen_by_tenant:
+                    active_tenants = set(seen_by_tenant.keys())
+                else:
+                    active_tenants = {"default"}
+
+                for t_id in sorted(active_tenants):
+                    stored_ids = self._doc_store.list_doc_ids_for_tenant(t_id)
+                    to_prune = sorted(stored_ids - seen_by_tenant.get(t_id, set()))
+                    if to_prune:
+                        self._doc_store.delete_by_doc_ids(to_prune, tenant_id=t_id)
+                        report.pruned += len(to_prune)
+
+                if report.pruned > 0:
+                    self.compact()
+
+        return report
+
+    def ingest_directory(
+        self,
+        directory: Path,
+        *,
+        max_chars: Optional[int] = None,
+        tenant_id: Optional[str] = None,
+        department: Optional[str] = None,
+        acl_roles: Optional[Sequence[str]] = None,
+        effective_from: Optional[str] = None,
+        expires_at: Optional[str] = None,
+        infer_department_from_folders: bool = False,
+        allow_frontmatter_acl: bool = False,
+        prune: bool = False,
+        batch_size: int = 64,
+    ) -> IngestReport:
+        """Incrementally ingest a directory of documents with SHA-256 skip, ACL-only updates, and optional pruning."""
+        report = IngestReport()
+        eff_max_chars = settings.chunk_max_chars if max_chars is None else int(max_chars)
+        scoped_override: Optional[str] = None
+        if tenant_id is not None:
+            scoped_override = str(tenant_id).strip()
+            if not scoped_override:
+                raise ValueError("tenant_id must be a non-empty string when specified.")
+
+        discovered = discover_documents_in_dir(
+            directory,
+            tenant_id=scoped_override,
+            department=department,
+            acl_roles=acl_roles,
+            effective_from=effective_from,
+            expires_at=expires_at,
+            infer_department_from_folders=infer_department_from_folders,
+            allow_frontmatter_acl=allow_frontmatter_acl,
+        )
+
+        with self._lock:
+            self._doc_store.validate_index_meta(
+                embedding_model=self.embedding_model,
+                embedding_dim=_detect_encoder_dim(self._encoder),
+            )
+            existing = self._doc_store.get_documents_state()
+            seen_by_tenant: Dict[str, set[str]] = {}
+            if scoped_override is not None:
+                seen_by_tenant.setdefault(scoped_override, set())
+
+            queued_chunks: List[Chunk] = []
+            queued_hashes: Dict[Tuple[str, str], str] = {}
+
+            for disc in discovered:
+                doc_key = (disc.tenant_id, disc.doc_id)
+                seen_by_tenant.setdefault(disc.tenant_id, set()).add(disc.doc_id)
+                prev = existing.get(doc_key)
+
+                if prev is not None and prev["content_sha256"] == disc.content_sha256:
+                    prev_acl = (prev["department"], prev["acl_roles"], prev["effective_from"], prev["expires_at"])
+                    cur_acl = (disc.department, disc.acl_roles, disc.effective_from, disc.expires_at)
+                    if prev_acl == cur_acl:
+                        report.skipped += 1
+                    else:
+                        self._doc_store.update_document_acl(
+                            disc.tenant_id,
+                            disc.doc_id,
+                            department=disc.department,
+                            acl_roles=disc.acl_roles,
+                            effective_from=disc.effective_from,
+                            expires_at=disc.expires_at,
+                        )
+                        report.metadata_updated += 1
+                    continue
+
+                doc_chunks = load_document(
+                    disc.path,
+                    max_chars=eff_max_chars,
+                    doc_id=disc.doc_id,
+                    display_name=disc.display_name,
+                    tenant_id=scoped_override,
+                    department=department,
+                    acl_roles=acl_roles,
+                    effective_from=effective_from,
+                    expires_at=expires_at,
+                    default_metadata=disc.default_metadata,
+                    manifest_metadata=disc.manifest_metadata,
+                    allow_frontmatter_acl=allow_frontmatter_acl,
+                    warnings=report.warnings,
+                )
+                if doc_chunks:
+                    queued_chunks.extend(doc_chunks)
+                    queued_hashes[doc_key] = disc.content_sha256
+                    if prev is not None:
+                        report.updated += 1
+                    else:
+                        report.added += 1
+                elif prev is not None:
+                    self._doc_store.delete_by_doc_ids([disc.doc_id], tenant_id=disc.tenant_id)
+
+            if queued_chunks:
+                report.chunks_indexed = self.index_chunks(
+                    queued_chunks,
+                    batch_size=batch_size,
+                    content_hashes=queued_hashes,
+                )
+
+            if prune:
+                if scoped_override is not None:
+                    active_tenants = {scoped_override}
+                elif seen_by_tenant:
+                    active_tenants = set(seen_by_tenant.keys())
+                else:
+                    active_tenants = {"default"}
+
+                for t_id in sorted(active_tenants):
+                    stored_ids = self._doc_store.list_doc_ids_for_tenant(t_id)
+                    to_prune = sorted(stored_ids - seen_by_tenant.get(t_id, set()))
+                    if to_prune:
+                        self._doc_store.delete_by_doc_ids(to_prune, tenant_id=t_id)
+                        report.pruned += len(to_prune)
+
+                if report.pruned > 0:
+                    self.compact()
+
+        return report
 
     def count(self, access: Optional[AccessContext] = None) -> int:
         with self._lock:
@@ -175,6 +513,10 @@ class HybridDocIndex:
         )
 
         with self._lock:
+            self._doc_store.validate_index_meta(
+                embedding_model=self.embedding_model,
+                embedding_dim=int(q_vec.shape[0]),
+            )
             allowed_ids, allowed_slots = self._doc_store.eligible_vector_slots(ctx)
             if len(allowed_slots) == 0:
                 return []
@@ -255,9 +597,9 @@ class HybridDocIndex:
 
     def close(self) -> None:
         with self._lock:
-            if self._owns_vector_store:
+            if self._owns_vector_store and getattr(self, "_vector_store", None) is not None:
                 self._vector_store.close()
-            if self._owns_document_store:
+            if self._owns_document_store and getattr(self, "_doc_store", None) is not None:
                 self._doc_store.close()
 
     def __enter__(self) -> "HybridDocIndex":
@@ -275,6 +617,7 @@ class HybridDocIndex:
 
 __all__ = [
     "HybridDocIndex",
+    "IngestReport",
     "reciprocal_rank_fusion",
     "tokenize_for_bm25",
 ]
