@@ -49,6 +49,11 @@ def ragbench_cache_key(
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
+def _sanitize_slug(val: str) -> str:
+    """Convert an arbitrary subset/split string into a safe ASCII filename slug."""
+    return re.sub(r"[^a-z0-9_-]+", "_", str(val or "").strip().lower()).strip("_") or "default"
+
+
 def default_ragbench_db_path(
     subset: str,
     split: str,
@@ -65,7 +70,13 @@ def default_ragbench_db_path(
         chunk_max_chars=cfg.chunk_max_chars,
         schema_version=schema_version,
     )
-    return cfg.storage_dir / f"ragbench_{subset.lower()}_{split.lower()}_{key}.db"
+    subset_slug = _sanitize_slug(subset)
+    split_slug = _sanitize_slug(split)
+    root = cfg.storage_dir.resolve()
+    target = (cfg.storage_dir / f"ragbench_{subset_slug}_{split_slug}_{key}.db").resolve()
+    if not target.is_relative_to(root):
+        raise ValueError(f"Resolved RAGBench DB path escapes storage_dir: {target}")
+    return target
 
 
 def _compute_corpus_fingerprint(chunks: Sequence[Chunk]) -> str:
@@ -78,9 +89,13 @@ def _compute_corpus_fingerprint(chunks: Sequence[Chunk]) -> str:
     return hasher.hexdigest()
 
 
-def _wipe_index_files(db_path: Path) -> None:
+def _wipe_index_files(db_path: Path, *, allowed_root: Optional[Path] = None) -> None:
     """Remove a SQLite DB along with its WAL/SHM and memmap vector sidecar files."""
-    base = Path(db_path)
+    base = Path(db_path).resolve()
+    if allowed_root is not None:
+        root = Path(allowed_root).resolve()
+        if not base.is_relative_to(root):
+            raise ValueError(f"Refusing to wipe index outside storage root: {base}")
     candidates = [
         base,
         base.parent / f"{base.name}-wal",
@@ -452,8 +467,8 @@ def run_within_doc_retrieval_benchmark(
                             rrf_k=cfg.rrf_k,
                             top_k=cfg.rrf_top_k,
                         ),
-                        top_k=cfg.rerank_top_k,
-                        min_score=cfg.rerank_min_score,
+                        top_k=cfg.rrf_top_k,
+                        min_score=float("-inf"),
                         strict_floor=False,
                     ),
                     "hybrid_reranked_floor": lambda q, _i=idx: reranker.rerank(
@@ -494,7 +509,7 @@ def run_within_doc_retrieval_benchmark(
     raw_r5: Dict[str, List[float]] = {}
     for name in strategy_names:
         ranks = ranks_by_strat[name]
-        metrics: Dict[str, Any] = compute_retrieval_metrics(ranks)
+        metrics: Dict[str, Any] = compute_retrieval_metrics(ranks, rerank_top_k=cfg.rerank_top_k)
         metrics.update(compute_latency_percentiles(lats_by_strat[name]))
         if name in floor_strategies:
             metrics.update(compute_abstention_metrics(abstained_by_strat[name], []))
@@ -592,7 +607,7 @@ def run_ragbench_retrieval_benchmark(
 
     cache_hit = (not rebuild_index) and _is_ragbench_cache_compatible(target_db, expected_meta, len(chunks))
     if not cache_hit:
-        _wipe_index_files(target_db)
+        _wipe_index_files(target_db, allowed_root=cfg.storage_dir if db_path is None else None)
 
     reranker = reranker or CrossEncoderReranker(config=cfg)
 
@@ -638,8 +653,8 @@ def run_ragbench_retrieval_benchmark(
                     rrf_k=cfg.rrf_k,
                     top_k=cfg.rrf_top_k,
                 ),
-                top_k=cfg.rerank_top_k,
-                min_score=cfg.rerank_min_score,
+                top_k=cfg.rrf_top_k,
+                min_score=float("-inf"),
                 strict_floor=False,
             ),
             "hybrid_reranked_floor": lambda q: reranker.rerank(
@@ -673,7 +688,7 @@ def run_ragbench_retrieval_benchmark(
                 abstained.append(len(hits) == 0)
                 ranks.append(any_gold_rank(item["expected_docs"], hits))
 
-            metrics: Dict[str, Any] = compute_retrieval_metrics(ranks)
+            metrics: Dict[str, Any] = compute_retrieval_metrics(ranks, rerank_top_k=cfg.rerank_top_k)
             metrics.update(compute_latency_percentiles(latencies))
             if name in floor_strategies:
                 metrics.update(compute_abstention_metrics(abstained, []))

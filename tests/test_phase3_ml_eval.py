@@ -9,6 +9,7 @@ from typing import Any, Dict, List
 
 import numpy as np
 import pandas as pd
+import pytest
 import scipy.stats as scipy_stats
 from typer.testing import CliRunner
 
@@ -18,6 +19,7 @@ from pyme_rag.cli import app
 from pyme_rag.config import Settings, settings
 from pyme_rag.evaluation.benchmark import (
     _doc_rank,
+    _score_answer_match,
     evaluate_abstention_calibration,
     evaluate_router,
     format_retrieval_markdown,
@@ -27,6 +29,7 @@ from pyme_rag.evaluation.benchmark import (
     verify_sql_references,
 )
 from pyme_rag.evaluation.ragbench_loader import (
+    _wipe_index_files,
     any_gold_rank,
     build_ragbench_retrieval_set,
     default_ragbench_db_path,
@@ -39,7 +42,7 @@ from pyme_rag.ingestion.doc_loader import chunk_markdown_sections, load_document
 from pyme_rag.ingestion.table_loader import get_table_columns, load_table_file, load_tables_from_dir
 from pyme_rag.retrieval import doc_index as doc_index_mod
 from pyme_rag.retrieval import reranker as reranker_mod
-from pyme_rag.retrieval.doc_index import HybridDocIndex, tokenize_for_bm25
+from pyme_rag.retrieval.doc_index import HybridDocIndex, compute_hybrid_confidence, tokenize_for_bm25
 from pyme_rag.retrieval.reranker import CrossEncoderReranker
 from pyme_rag.retrieval.sql_engine import SafeSQLEngine
 
@@ -703,10 +706,7 @@ def test_med07_seeded_shuffling_cluster_bootstrap_in_cuad_and_standardized_holm_
     for t in cuad_report["paired_tests"]:
         assert t["bootstrap_unit"] == "cluster"
         assert t["n_clusters"] == 4
-        if t["metric"].startswith("recall"):
-            assert t["test"] == "mcnemar_exact"
-        else:
-            assert t["test"] == "wilcoxon"
+        assert t["test"] == "wilcoxon_cluster"
 
 
 # =============================================================================
@@ -941,3 +941,295 @@ def test_low03_thread_safe_encoder_and_reranker_caches(monkeypatch):
     assert len({id(o) for o in ce_objs}) == 1
     with reranker_mod._ENCODER_CACHE_LOCK:
         reranker_mod._ENCODER_CACHE.pop(ce_key, None)
+
+
+# =============================================================================
+# Phase 3 Pre-Merge Blind Review Regression Tests (HIGH-1/2, MED-1..4, LOW-1/2)
+# =============================================================================
+
+
+def test_review_high1_single_channel_dense_only_and_bm25_only_do_not_falsely_abstain(tmp_path):
+    cfg = Settings()
+    assert cfg.use_reranker is False
+
+    # 1) Direct confidence calibration check: strong Dense-only and strong BM25-only pass default floor.
+    dense_only_conf = compute_hybrid_confidence(
+        {"score": 1.0 / 61.0, "dense_score": 0.85, "text": "Unrelated phrasing with synonyms."},
+        query="semantic synonym query",
+        rrf_k=cfg.rrf_k,
+    )
+    bm25_only_conf = compute_hybrid_confidence(
+        {"score": 1.0 / 61.0, "bm25_score": 8.5, "text": "Exact code ZXQ-991 specification."},
+        query="ZXQ-991",
+        rrf_k=cfg.rrf_k,
+    )
+    weak_noise_conf = compute_hybrid_confidence(
+        {"score": 2.0 / 61.0, "dense_score": 0.12, "bm25_score": 1e-6, "text": "Gold SLA is 4 hours."},
+        query="What is the quantum banana recipe on Mars?",
+        rrf_k=cfg.rrf_k,
+    )
+    assert dense_only_conf >= cfg.abstention_min_score
+    assert bm25_only_conf >= cfg.abstention_min_score
+    assert weak_noise_conf < cfg.abstention_min_score
+
+    # 2) End-to-end PymeAssistant.ask with strong Dense-only hit (0 BM25 overlap, cosine >= 0.9).
+    class _SemanticSynonymEncoder:
+        dim = 4
+
+        def encode(self, texts, convert_to_numpy=True):
+            rows = []
+            for t in texts:
+                tl = t.lower()
+                if "compensation" in tl or "remuneration" in tl:
+                    rows.append(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32))
+                else:
+                    rows.append(np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32))
+            return np.vstack(rows)
+
+    class _StubLLM:
+        def complete(self, prompt, system_prompt=None, temperature=0.0, max_tokens=512):
+            return "Grounded answer [1]."
+
+    with HybridDocIndex(db_path=tmp_path / "dense_only.db", encoder=_SemanticSynonymEncoder(), config=cfg) as idx:
+        idx.index_chunks(
+            chunk_markdown_sections("# Pay\nExecutive remuneration is paid monthly.", doc_id="pay.md", filename="pay.md")
+        )
+        # Zero BM25 hits for synonym query, yet cosine = 1.0 -> must NOT abstain.
+        assert idx.search_bm25("compensation schedule") == []
+        assistant = PymeAssistant(
+            doc_index=idx,
+            sql_engine=SafeSQLEngine(db_path=tmp_path / "missing.db", llm_client=_StubLLM()),
+            llm_client=_StubLLM(),
+            config=cfg,
+        )
+        res_dense = assistant.ask("compensation schedule", mode="hybrid")
+        assert res_dense.abstained is False
+        assert res_dense.citations[0]["doc_id"] == "pay.md"
+
+    # 3) End-to-end PymeAssistant.ask with strong BM25-only hit (orthogonal dense vector, cosine = 0.0).
+    class _OrthogonalDenseEncoder:
+        dim = 4
+
+        def encode(self, texts, convert_to_numpy=True):
+            rows = []
+            for t in texts:
+                if "zxq-991" in t.lower() and "spec" not in t.lower():
+                    rows.append(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32))
+                else:
+                    rows.append(np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32))
+            return np.vstack(rows)
+
+    bm25_cfg = Settings(dense_top_k=1, bm25_top_k=5, rrf_top_k=5, use_reranker=False)
+    with HybridDocIndex(db_path=tmp_path / "bm25_only.db", encoder=_OrthogonalDenseEncoder(), config=bm25_cfg) as idx:
+        docs = [
+            chunk_markdown_sections(f"# Filler {i}\nStandard filler manual entry {i}.", doc_id=f"f{i}.md", filename=f"f{i}.md")
+            for i in range(6)
+        ]
+        target = chunk_markdown_sections(
+            "# Spec\nZXQ-991 titanium actuator calibration spec.", doc_id="zxq.md", filename="zxq.md"
+        )
+        idx.index_chunks([c for group in docs for c in group] + target)
+        assistant = PymeAssistant(
+            doc_index=idx,
+            sql_engine=SafeSQLEngine(db_path=tmp_path / "missing.db", llm_client=_StubLLM()),
+            llm_client=_StubLLM(),
+            config=bm25_cfg,
+        )
+        res_bm25 = assistant.ask("ZXQ-991", mode="hybrid")
+        assert res_bm25.abstained is False
+        assert any(c["doc_id"] == "zxq.md" for c in res_bm25.citations)
+
+
+def test_review_high2_identity_reranker_matches_hybrid_rrf_on_recall5_ndcg5_and_mrr(tmp_path):
+    class _IdentityCE:
+        def predict(self, pairs, batch_size=32):
+            # Strictly descending scores preserve exact input RRF ranking (including negative values!).
+            return [1.0 - float(i) for i in range(len(pairs))]
+
+    # Create 8 docs where gold doc appears at rank 5 for some queries to prove top-4 truncation is gone.
+    cfg = Settings(storage_dir=tmp_path, dense_top_k=10, bm25_top_k=10, rrf_top_k=10, rerank_top_k=4)
+    rows = []
+    for q_i in range(6):
+        docs = [f"Common topic_{q_i} overview document {j} with general notes." for j in range(5)]
+        docs.append(f"Deep technical detail for topic_{q_i} code_rare_{q_i}.")
+        rows.append(
+            {
+                "id": f"id_{q_i}",
+                "question": f"Explain topic_{q_i} overview and detail",
+                "documents": docs,
+                "all_relevant_sentence_keys": ["5a"],
+            }
+        )
+
+    report = run_ragbench_retrieval_benchmark(
+        subset="techqa",
+        split="test",
+        max_questions=6,
+        reranker=CrossEncoderReranker(encoder=_IdentityCE(), config=cfg),
+        config=cfg,
+        seed=42,
+        rows=rows,
+        encoder=_CountingHashEncoder(dim=32),
+    )
+    rrf_m = report["strategies"]["hybrid_rrf"]
+    ce_m = report["strategies"]["hybrid_reranked"]
+
+    assert ce_m["recall_at_1"] == rrf_m["recall_at_1"]
+    assert ce_m["recall_at_3"] == rrf_m["recall_at_3"]
+    assert ce_m["recall_at_rerank_top_k"] == rrf_m["recall_at_rerank_top_k"]
+    assert ce_m["recall_at_5"] == rrf_m["recall_at_5"]
+    assert ce_m["ndcg_at_5"] == rrf_m["ndcg_at_5"]
+    assert ce_m["mrr"] == rrf_m["mrr"]
+
+    paired_by_name = {t["metric"]: t for t in report["paired_tests"]}
+    for metric in (
+        "mrr_hybrid_rrf_vs_hybrid_reranked",
+        "recall1_hybrid_rrf_vs_hybrid_reranked",
+        "recall5_hybrid_rrf_vs_hybrid_reranked",
+    ):
+        assert paired_by_name[metric]["mean_delta"] == 0.0
+
+
+def test_review_med1_generic_single_word_columns_and_spanish_conjunction_que():
+    tables = ["records", "clientes"]
+    cols = {
+        "records": ["id", "name", "date", "type", "status", "category", "notes", "estado", "nombre", "fecha", "tipo"],
+        "clientes": ["cliente_id", "nombre", "estado", "fecha", "tipo", "notas"],
+    }
+
+    # Generic single-word columns must NOT hijack non-SQL questions.
+    assert route_question(
+        "What is the exact date of the planned 2027 Madrid office relocation?",
+        tables,
+        table_columns=cols,
+    ) == "docs"
+    assert route_question("What is the name of the CEO?", tables, table_columns=cols) == "docs"
+    assert route_question("What is the status of the Berlin branch?", tables, table_columns=cols) == "docs"
+    assert route_question("What type of coffee is served in the office?", tables, table_columns=cols) == "docs"
+
+    # Spanish conjunction 'que' must NOT trigger SQL lookup cue.
+    assert route_question(
+        "Creo que el departamento de clientes tiene horario de verano.",
+        tables,
+        table_columns=cols,
+    ) == "docs"
+    assert route_question(
+        "La guía explica que los clientes nuevos reciben bienvenida.",
+        tables,
+        table_columns=cols,
+    ) == "docs"
+
+    # Sentence-initial interrogative '¿Qué ...' paired with a real table still routes to SQL.
+    assert route_question(
+        "¿Qué clientes están registrados en Madrid?",
+        tables,
+        table_columns=cols,
+    ) == "sql"
+
+
+def test_review_med2_clustered_compare_paired_uses_cluster_level_pvalue():
+    # 6 clusters x 10 identical observations: 4 clusters +1.0, 2 clusters -1.0.
+    # Observation-level n=60 would falsely claim significance (p < 0.01),
+    # whereas cluster-level G=6 has CI straddling 0 and p >= 0.05 (not significant).
+    ctrl = [0.0] * 60
+    trt = [1.0] * 40 + [-1.0] * 20
+    groups = [f"doc_{i // 10}" for i in range(60)]
+
+    res = compare_paired(ctrl, trt, "mrr_clustered", metric_type="continuous", groups=groups, seed=42)
+    assert res["test"] == "wilcoxon_cluster"
+    assert res["bootstrap_unit"] == "cluster"
+    assert res["n_clusters"] == 6
+    assert res["ci_95"][0] <= 0.0 <= res["ci_95"][1]
+    assert res["p_value"] >= 0.05
+    assert res["significant"] is False
+
+
+def test_review_med3_score_answer_match_ignores_citation_bracket_numbers():
+    assert _score_answer_match("There are zero overdue invoices [5].", 5, abstained=False) is False
+    assert (
+        _score_answer_match(
+            "Employees cannot work remotely [2] [3].",
+            "2 days remote per week (3 days office)",
+            abstained=False,
+        )
+        is False
+    )
+    # Valid grounded answers with citations still match.
+    assert _score_answer_match("There are 5 overdue invoices [1].", 5, abstained=False) is True
+    assert (
+        _score_answer_match(
+            "Staff receive 2 days remote per week and 3 days in the office [1].",
+            "2 days remote per week (3 days office)",
+            abstained=False,
+        )
+        is True
+    )
+
+
+def test_review_med4_ragbench_split_sanitization_and_cli_rejection(tmp_path):
+    cfg = Settings(storage_dir=tmp_path)
+
+    # 1) HF slice syntax 'test[:50]' produces a Windows-safe filename inside storage_dir & distinct hash.
+    p_slice_50 = default_ragbench_db_path("techqa", "test[:50]", config=cfg)
+    p_slice_100 = default_ragbench_db_path("techqa", "test[:100]", config=cfg)
+    assert p_slice_50.resolve().is_relative_to(tmp_path.resolve())
+    assert ":" not in p_slice_50.name and "[" not in p_slice_50.name and "]" not in p_slice_50.name
+    assert p_slice_50.name != p_slice_100.name
+
+    # 2) Path traversal split is safely neutralized inside storage_dir by default_ragbench_db_path.
+    p_evil = default_ragbench_db_path("techqa", "a/../../../evil", config=cfg)
+    assert p_evil.resolve().is_relative_to(tmp_path.resolve())
+    assert "/" not in p_evil.name and "\\" not in p_evil.name and ".." not in p_evil.name
+
+    # 3) _wipe_index_files refuses to wipe outside allowed_root.
+    outside_db = tmp_path.parent / "outside_protected.db"
+    with pytest.raises(ValueError, match="outside storage root"):
+        _wipe_index_files(outside_db, allowed_root=tmp_path)
+
+    # 4) CLI rejects '--split a/../../../evil' with non-zero exit code.
+    runner = CliRunner()
+    bad_res = runner.invoke(app, ["eval-ragbench", "--subset", "techqa", "--split", "a/../../../evil"])
+    assert bad_res.exit_code != 0
+
+
+def test_review_low1_wilcoxon_snaps_sub_zero_tol_residuals():
+    # Five 1e-12 floating-point noise residuals + one real +0.5 delta -> effectively 1 non-zero pair -> p == 1.0.
+    ctrl = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    trt = [1e-12, 1e-12, 1e-12, 1e-12, 1e-12, 0.5]
+    res = compare_paired(ctrl, trt, "mrr_residuals", metric_type="continuous")
+    assert res["test"] == "wilcoxon"
+    assert res["p_value"] == 1.0
+    assert res["significant"] is False
+
+
+def test_review_low2_verify_sql_references_handles_single_row_single_col_list_expected(tmp_path):
+    csv_path = tmp_path / "inventory.csv"
+    pd.DataFrame(
+        [
+            {"sku": "CM-501", "stock_qty": 2, "min_stock": 5},
+            {"sku": "NP-101", "stock_qty": 14, "min_stock": 10},
+        ]
+    ).to_csv(csv_path, index=False)
+    tables_db = tmp_path / "tables.db"
+    load_table_file(csv_path, tables_db)
+
+    q_file = tmp_path / "single_list_sql.json"
+    q_file.write_text(
+        json.dumps(
+            [
+                {
+                    "id": "sql_single_list",
+                    "category": "sql",
+                    "question": "Which SKU is below minimum stock?",
+                    "reference_sql": "SELECT sku FROM inventory WHERE stock_qty < min_stock",
+                    "expected_answer": ["CM-501"],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    checks = verify_sql_references(q_file, tables_db)
+    assert len(checks) == 1
+    assert checks[0]["actual"] == ["CM-501"]
+    assert checks[0]["passed"] is True
+    assert checks[0]["error"] is None

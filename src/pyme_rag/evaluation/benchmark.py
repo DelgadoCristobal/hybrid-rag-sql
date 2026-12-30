@@ -124,18 +124,37 @@ def _doc_rank(expected_doc: str, items: List[Dict[str, Any]]) -> Optional[int]:
     return None
 
 
-def compute_retrieval_metrics(ranks: Sequence[Optional[int]]) -> Dict[str, float]:
+def compute_retrieval_metrics(
+    ranks: Sequence[Optional[int]],
+    *,
+    rerank_top_k: Optional[int] = None,
+) -> Dict[str, float]:
     n = len(ranks)
     if n == 0:
-        return {"recall_at_1": 0.0, "recall_at_3": 0.0, "recall_at_5": 0.0, "mrr": 0.0, "ndcg_at_5": 0.0}
+        out: Dict[str, float] = {
+            "recall_at_1": 0.0,
+            "recall_at_3": 0.0,
+            "recall_at_5": 0.0,
+            "mrr": 0.0,
+            "ndcg_at_5": 0.0,
+        }
+        if rerank_top_k is not None:
+            out["recall_at_rerank_top_k"] = 0.0
+        return out
     ndcg_5 = sum((1.0 / math.log2(r + 1)) if (r is not None and r <= 5) else 0.0 for r in ranks) / n
-    return {
+    out = {
         "recall_at_1": round(sum(1 for r in ranks if r is not None and r <= 1) / n, 4),
         "recall_at_3": round(sum(1 for r in ranks if r is not None and r <= 3) / n, 4),
         "recall_at_5": round(sum(1 for r in ranks if r is not None and r <= 5) / n, 4),
         "mrr": round(sum((1.0 / r) if r is not None else 0.0 for r in ranks) / n, 4),
         "ndcg_at_5": round(ndcg_5, 4),
     }
+    if rerank_top_k is not None:
+        k_prod = max(1, int(rerank_top_k))
+        out["recall_at_rerank_top_k"] = round(
+            sum(1 for r in ranks if r is not None and r <= k_prod) / n, 4
+        )
+    return out
 
 
 def compute_abstention_metrics(
@@ -406,8 +425,8 @@ def run_retrieval_benchmark(
                 rrf_k=cfg.rrf_k,
                 top_k=cfg.rrf_top_k,
             ),
-            top_k=cfg.rerank_top_k,
-            min_score=cfg.rerank_min_score,
+            top_k=cfg.rrf_top_k,
+            min_score=float("-inf"),
             strict_floor=False,
         ),
         "hybrid_reranked_floor": lambda q: reranker.rerank(
@@ -448,7 +467,7 @@ def run_retrieval_benchmark(
             ans_abstained.append(len(hits) == 0)
             ranks.append(_doc_rank(item["expected_doc"], hits))
 
-        metrics: Dict[str, Any] = compute_retrieval_metrics(ranks)
+        metrics: Dict[str, Any] = compute_retrieval_metrics(ranks, rerank_top_k=cfg.rerank_top_k)
         metrics.update(compute_latency_percentiles(latencies))
 
         if name in floor_strategies:
@@ -506,21 +525,26 @@ def format_retrieval_markdown(report: Dict[str, Any]) -> str:
             ),
         ]
 
+    prod_k = meta.get("rerank_top_k") if meta else None
+    prod_col = f"Recall@{prod_k}" if prod_k is not None else "Recall@k"
     lines += [
         "",
-        "| Strategy | Recall@1 | Recall@3 | Recall@5 | MRR | p50 (ms) | p95 (ms) | p99 (ms) | False Abstain | Abstain Recall | Abstain F1 |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        f"| Strategy | Recall@1 | Recall@3 | {prod_col} | Recall@5 | MRR | nDCG@5 | p50 (ms) | p95 (ms) | p99 (ms) | False Abstain | Abstain Recall | Abstain F1 |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for name, m in report["strategies"].items():
         p50 = m.get("p50_latency_ms", m.get("median_latency_ms", 0.0))
         p95 = m.get("p95_latency_ms", p50)
         p99 = m.get("p99_latency_ms", p50)
+        r_prod = m.get("recall_at_rerank_top_k")
+        r_prod_str = f"{r_prod:.3f}" if r_prod is not None else "-"
+        ndcg5 = m.get("ndcg_at_5", 0.0)
         far_str = f"{m['false_abstention_rate']:.3f}" if m.get("false_abstention_rate") is not None else "-"
         ar_str = f"{m['abstention_recall']:.3f}" if m.get("abstention_recall") is not None else "-"
         af1_str = f"{m['abstention_f1']:.3f}" if m.get("abstention_f1") is not None else "-"
         lines.append(
-            f"| `{name}` | {m['recall_at_1']:.3f} | {m['recall_at_3']:.3f} | "
-            f"{m['recall_at_5']:.3f} | {m['mrr']:.3f} | {p50:.1f} | {p95:.1f} | {p99:.1f} | "
+            f"| `{name}` | {m['recall_at_1']:.3f} | {m['recall_at_3']:.3f} | {r_prod_str} | "
+            f"{m['recall_at_5']:.3f} | {m['mrr']:.3f} | {ndcg5:.3f} | {p50:.1f} | {p95:.1f} | {p99:.1f} | "
             f"{far_str} | {ar_str} | {af1_str} |"
         )
     lines += [
@@ -577,7 +601,7 @@ def _extract_sql_actual(res: Dict[str, Any], expected: Any) -> Any:
     rows = res.get("rows") or []
     if not rows:
         return None if expected is None else []
-    if len(rows) == 1 and len(cols) == 1:
+    if len(rows) == 1 and len(cols) == 1 and not isinstance(expected, list):
         return rows[0][0]
     if len(rows) == 1 and isinstance(expected, dict):
         return dict(zip(cols, rows[0]))
@@ -716,22 +740,23 @@ def _number_in_answer(answer: str, target: float, *, rel_tol: float = 1e-4, abs_
 
 
 def _score_answer_match(answer: str, expected: Any, *, abstained: bool) -> Optional[bool]:
-    """Deterministic automated exact/numeric/structured answer matcher."""
+    """Deterministic automated exact/numeric/structured answer matcher (ignoring [N] citation markers)."""
     if expected is None:
         return None
     if abstained or not answer or not answer.strip():
         return False
 
-    ans_norm = " ".join(fold_diacritics(answer).lower().split())
+    clean_answer = _CITATION_RE.sub("", answer)
+    ans_norm = " ".join(fold_diacritics(clean_answer).lower().split())
 
     if isinstance(expected, (int, float)) and not isinstance(expected, bool):
-        return _number_in_answer(answer, float(expected))
+        return _number_in_answer(clean_answer, float(expected))
 
     if isinstance(expected, dict):
-        return all(_score_answer_match(answer, val, abstained=False) is True for val in expected.values())
+        return all(_score_answer_match(clean_answer, val, abstained=False) is True for val in expected.values())
 
     if isinstance(expected, list):
-        return all(_score_answer_match(answer, elem, abstained=False) is True for elem in expected)
+        return all(_score_answer_match(clean_answer, elem, abstained=False) is True for elem in expected)
 
     exp_str = str(expected).strip()
     if not exp_str:
@@ -744,7 +769,7 @@ def _score_answer_match(answer: str, expected: Any, *, abstained: bool) -> Optio
     exp_nums = _extract_numbers(exp_str)
     exp_emails = [e.lower() for e in _EMAIL_RE.findall(exp_str)]
     if exp_nums or exp_emails:
-        nums_ok = all(_number_in_answer(answer, n) for n in exp_nums)
+        nums_ok = all(_number_in_answer(clean_answer, n) for n in exp_nums)
         emails_ok = all(em in ans_norm for em in exp_emails)
         return nums_ok and emails_ok
 

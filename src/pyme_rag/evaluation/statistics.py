@@ -106,32 +106,55 @@ def compare_paired(
     if metric_type == "binary":
         if n > 0 and not is_bin_vals:
             raise ValueError(f"Binary metric {metric!r} received non-binary values.")
-        use_mcnemar = True
+        use_mcnemar = filtered_groups is None
     elif metric_type == "continuous":
         use_mcnemar = False
     else:
-        use_mcnemar = is_bin_vals and _is_binary_metric_name(metric)
+        use_mcnemar = filtered_groups is None and is_bin_vals and _is_binary_metric_name(metric)
 
-    test_name = "mcnemar_exact" if use_mcnemar else "wilcoxon"
-    boot_unit = "cluster" if filtered_groups is not None else "observation"
+    is_clustered = filtered_groups is not None
+    test_name = "wilcoxon_cluster" if is_clustered else ("mcnemar_exact" if use_mcnemar else "wilcoxon")
+    boot_unit = "cluster" if is_clustered else "observation"
 
-    if n < 3:
+    cluster_means: Optional[np.ndarray] = None
+    n_clusters: Optional[int] = None
+    if is_clustered:
+        cluster_map: Dict[Hashable, List[float]] = {}
+        for g, d in zip(filtered_groups, deltas):
+            cluster_map.setdefault(g, []).append(float(d))
+        cluster_means = np.asarray([float(np.mean(vals)) for vals in cluster_map.values()], dtype=float)
+        n_clusters = int(len(cluster_means))
+
+    if n < 3 or (n_clusters is not None and n_clusters < 3):
+        err_msg = (
+            "Sample size too small (n_clusters < 3)"
+            if (n_clusters is not None and n_clusters < 3)
+            else "Sample size too small (n < 3)"
+        )
         err_out: Dict[str, Any] = {
             "metric": metric,
             "n": n,
             "test": test_name,
             "bootstrap_unit": boot_unit,
-            "error": "Sample size too small (n < 3)",
+            "error": err_msg,
         }
-        if filtered_groups is not None:
-            err_out["n_clusters"] = len(set(filtered_groups))
+        if n_clusters is not None:
+            err_out["n_clusters"] = n_clusters
         return err_out
 
     mean_control = round(float(np.mean(c)), 4)
     mean_treatment = round(float(np.mean(t)), 4)
     mean_delta = float(np.mean(deltas))
+    clean_deltas = np.where(np.abs(deltas) <= ZERO_TOL, 0.0, deltas)
 
-    if int(np.sum(np.abs(deltas) > ZERO_TOL)) == 0:
+    if is_clustered and cluster_means is not None:
+        clean_cluster_deltas = np.where(np.abs(cluster_means) <= ZERO_TOL, 0.0, cluster_means)
+        has_nonzero = int(np.sum(np.abs(clean_cluster_deltas) > ZERO_TOL)) > 0
+    else:
+        clean_cluster_deltas = None
+        has_nonzero = int(np.sum(np.abs(clean_deltas) > ZERO_TOL)) > 0
+
+    if not has_nonzero:
         zero_out: Dict[str, Any] = {
             "metric": metric,
             "n": n,
@@ -148,25 +171,29 @@ def compare_paired(
         if use_mcnemar:
             zero_out["discordant_b"] = 0
             zero_out["discordant_c"] = 0
-        if filtered_groups is not None:
-            zero_out["n_clusters"] = len(set(filtered_groups))
+        if n_clusters is not None:
+            zero_out["n_clusters"] = n_clusters
         return zero_out
 
-    if use_mcnemar:
+    b = 0
+    c_disc = 0
+    if is_clustered and clean_cluster_deltas is not None:
+        w_res = stats.wilcoxon(clean_cluster_deltas, alternative="two-sided", zero_method="wilcox")
+        p_val = float(w_res.pvalue)
+        effect_r = rank_biserial_kerby(clean_cluster_deltas, zero_tol=ZERO_TOL)
+    elif use_mcnemar:
         b = int(np.sum((t > 0.5) & (c <= 0.5)))
         c_disc = int(np.sum((t <= 0.5) & (c > 0.5)))
         n_disc = b + c_disc
         p_val = float(stats.binomtest(k=b, n=n_disc, p=0.5, alternative="two-sided").pvalue) if n_disc > 0 else 1.0
         effect_r = (b - c_disc) / n_disc if n_disc > 0 else 0.0
     else:
-        b = 0
-        c_disc = 0
-        w_res = stats.wilcoxon(t, c, alternative="two-sided", zero_method="wilcox")
+        w_res = stats.wilcoxon(clean_deltas, alternative="two-sided", zero_method="wilcox")
         p_val = float(w_res.pvalue)
-        effect_r = rank_biserial_kerby(deltas, zero_tol=ZERO_TOL)
+        effect_r = rank_biserial_kerby(clean_deltas, zero_tol=ZERO_TOL)
 
     ci_95, boot_unit, n_clusters = _bootstrap_ci(
-        deltas,
+        clean_deltas,
         groups=filtered_groups,
         alpha=alpha,
         bootstrap_resamples=bootstrap_resamples,

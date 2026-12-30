@@ -1,6 +1,7 @@
 import numpy as np
 
 from pyme_rag.assistant import ABSTAIN_MESSAGE, PymeAssistant, route_question
+from pyme_rag.config import Settings
 from pyme_rag.ingestion.doc_loader import chunk_markdown_sections
 from pyme_rag.retrieval.doc_index import HybridDocIndex
 from pyme_rag.retrieval.reranker import CrossEncoderReranker
@@ -57,6 +58,7 @@ def test_assistant_abstains_when_reranker_rejects_all_candidates(tmp_path):
         reranker=CrossEncoderReranker(encoder=_ScoreReranker(-5.0)),
         sql_engine=_FakeSQL(tmp_path / "missing.db", {}),
         llm_client=llm,
+        config=Settings(use_reranker=True),
     )
     res = assistant.ask("What is the CEO's personal mobile number?")
     assert res.abstained is True
@@ -73,6 +75,7 @@ def test_assistant_answers_with_citations_when_above_floor(tmp_path):
         reranker=CrossEncoderReranker(encoder=_ScoreReranker(6.5)),
         sql_engine=_FakeSQL(tmp_path / "missing.db", {}),
         llm_client=llm,
+        config=Settings(use_reranker=True),
     )
     res = assistant.ask("What is the Gold SLA response time?")
     assert res.abstained is False

@@ -23,7 +23,7 @@ class Settings(BaseSettings):
     rerank_top_k: int = 4
     rerank_min_score: float = 0.0
     rerank_max_chars: int = 1600
-    abstention_min_score: float = 0.53
+    abstention_min_score: float = 0.60
     sql_max_rows: int = 50
     sql_timeout_seconds: float = 2.0
     sql_max_steps: int = 5_000_000

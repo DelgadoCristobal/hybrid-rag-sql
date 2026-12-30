@@ -57,9 +57,13 @@ _SQL_STRONG_FILTER_RE = re.compile(
 _SQL_LOOKUP_CUE_RE = re.compile(
     r"\b(?:"
     r"which|what\s+is\s+the|what\s+are\s+the|show|list|find|get|filter|records?|"
-    r"cual\s+es|cuales\s+son|que|muestra|lista|busca|obten|registros?"
+    r"cual\s+es|cuales\s+son|que\s+(?:filas?|registros?|datos?|valores?)|"
+    r"muestra|lista|busca|obten|registros?"
     r")\b"
 )
+
+# Sentence-initial Spanish interrogative '¿Qué ...' / 'Que ...' paired strictly with a table match.
+_ES_LEADING_QUE_RE = re.compile(r"^\s*¿?\s*que\b")
 
 # Generic enterprise document/policy/procedure/contract intent signals (EN + ES, NFKD-folded, word boundaries).
 _DOC_INTENT_RE = re.compile(
@@ -85,7 +89,7 @@ _DOC_INTENT_RE = re.compile(
     r")\b"
 )
 
-# Ultra-generic sub-tokens from snake_case column names that should NOT trigger schema matching alone.
+# Ultra-generic column names and sub-tokens that should NOT trigger schema matching alone.
 _GENERIC_COL_SUBTOKENS = frozenset(
     {
         "id",
@@ -93,9 +97,16 @@ _GENERIC_COL_SUBTOKENS = frozenset(
         "no",
         "num",
         "name",
+        "nombre",
         "date",
+        "fecha",
         "time",
         "type",
+        "tipo",
+        "status",
+        "estado",
+        "category",
+        "categoria",
         "code",
         "net",
         "min",
@@ -211,7 +222,8 @@ def _extract_schema_match(
                 norm_col = _normalize_text(col)
                 if not norm_col:
                     continue
-                col_exact_tokens.update(_expand_morph_variants(norm_col))
+                if norm_col not in _GENERIC_COL_SUBTOKENS:
+                    col_exact_tokens.update(_expand_morph_variants(norm_col))
                 parts = [p for p in norm_col.split("_") if p]
                 for part in parts:
                     if len(part) >= 3 and part not in _GENERIC_COL_SUBTOKENS:
@@ -298,18 +310,25 @@ def route_question(
     schema_match = _extract_schema_match(q_norm, available_tables, table_columns)
     strong_schema = schema_match["strong_hit"]
     any_schema = schema_match["any_hit"]
+    has_table_lookup = has_lookup_cue or (
+        bool(_ES_LEADING_QUE_RE.search(q_norm)) and schema_match["table_hit"]
+    )
 
     # Determine SQL intent grounded in schema when column metadata is known.
     if table_columns is not None:
         if has_doc_intent:
             has_sql = has_sql_agg and strong_schema
         else:
-            has_sql = (has_sql_agg and any_schema) or (strong_schema and has_lookup_cue)
+            has_sql = (
+                (has_sql_agg and any_schema)
+                or (strong_schema and has_lookup_cue)
+                or (schema_match["table_hit"] and has_table_lookup)
+            )
     else:
         has_sql = (
             (has_sql_agg and strong_schema)
             or (has_strong_sql_filter and not has_doc_intent)
-            or (schema_match["table_hit"] and has_lookup_cue and not has_doc_intent)
+            or (schema_match["table_hit"] and has_table_lookup and not has_doc_intent)
         )
 
     if has_sql and has_doc_intent:

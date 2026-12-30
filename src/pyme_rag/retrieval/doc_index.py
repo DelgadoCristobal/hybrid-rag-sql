@@ -90,7 +90,7 @@ def compute_hybrid_confidence(
     rrf_k: int = 60,
     bm25_k: float = 4.0,
 ) -> float:
-    """Calibrated [0, 1] confidence combining RRF agreement with dense cosine, BM25, and lexical coverage."""
+    """Calibrated [0, 1] confidence preserving single-channel recall with a dual-channel RRF bonus."""
     rrf_score = float(item.get("score", 0.0))
     max_rrf = 2.0 / (max(1, int(rrf_k)) + 1)
     rrf_norm = min(1.0, max(0.0, rrf_score / max_rrf)) if max_rrf > 0 else 0.0
@@ -107,7 +107,8 @@ def compute_hybrid_confidence(
             d_terms = set(tokenize_for_bm25(str(item["text"])))
             lexical_norm = 0.7 * (len(q_terms & d_terms) / len(q_terms))
 
-    return round(rrf_norm * max(dense_pos, bm25_norm, lexical_norm), 6)
+    strength = max(dense_pos, bm25_norm, lexical_norm)
+    return round(min(1.0, 0.85 * strength + 0.15 * rrf_norm), 6)
 
 
 def reciprocal_rank_fusion(

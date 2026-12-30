@@ -203,6 +203,11 @@ def eval_ragbench(
     """Run the $0 offline retrieval benchmark on a real public enterprise dataset (RAGBench)."""
     if not _SUBSET_RE.fullmatch(subset):
         raise typer.BadParameter("Invalid subset name; must match ^[a-z0-9_-]+$.", param_hint="--subset")
+    if not split.strip() or "/" in split or "\\" in split or ".." in split:
+        raise typer.BadParameter(
+            "Invalid split name; must not contain path separators or '..'.",
+            param_hint="--split",
+        )
     out_path = output or Path(f"reports/ragbench_{subset}.md")
     report = run_ragbench_retrieval_benchmark(
         subset=subset,
