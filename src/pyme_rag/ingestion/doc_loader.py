@@ -25,9 +25,11 @@ _SINGLE_ABBREV_RE = re.compile(
 )
 _P_EJ_PREFIX_RE = re.compile(r"(?:^|[^A-Za-zÀ-ÿ])p\.$", re.IGNORECASE)
 _EJ_AFTER_RE = re.compile(r"^ej\.", re.IGNORECASE)
-_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(?:(`{3,})[^`\r\n]*|(~{3,})[^\r\n]*)$")
 _HEADING_RE = re.compile(r"^(#{1,4})\s+(.+?)\s*#*\s*$")
 _FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
+_YAML_MAPPING_LINE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*[ \t]*:(?:[ \t].*)?$")
+_MD_SUBHEADING_RE = re.compile(r"^#{2,6}\s+")
 _ACL_MANIFEST_FILENAME = "acl_manifest.json"
 _KNOWN_FRONTMATTER_KEYS = frozenset({"tenant_id", "department", "acl_roles", "effective_from", "expires_at"})
 
@@ -86,12 +88,41 @@ def _normalize_roles(raw_roles: Any) -> Tuple[str, ...]:
     raise ValueError(f"Unsupported acl_roles format: {raw_roles!r}")
 
 
+def _is_yaml_frontmatter_block(raw_block: str) -> bool:
+    """Return True only when a leading ---...--- block is valid YAML frontmatter, not prose or headings."""
+    has_mapping = False
+    in_mapping = False
+    for raw_line in raw_block.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("#"):
+            if _MD_SUBHEADING_RE.match(stripped):
+                return False
+            continue
+        is_indented = raw_line[0] in (" ", "\t")
+        if is_indented:
+            if not in_mapping:
+                return False
+            continue
+        if stripped == "-" or stripped.startswith("- "):
+            if not in_mapping:
+                return False
+            continue
+        if _YAML_MAPPING_LINE_RE.match(raw_line):
+            has_mapping = True
+            in_mapping = True
+            continue
+        return False
+    return has_mapping
+
+
 def parse_markdown_frontmatter(text: str) -> Tuple[Dict[str, Any], str]:
     """Parse lightweight YAML-subset frontmatter from Markdown and return (metadata, body)."""
     if not text:
         return {}, ""
     match = _FRONTMATTER_RE.match(text)
-    if not match:
+    if not match or not _is_yaml_frontmatter_block(match.group(1)):
         return {}, text
 
     raw_block = match.group(1)
@@ -290,7 +321,7 @@ def _split_paragraphs_preserving_fences(body: str, *, is_markdown: bool) -> List
         if in_fence is None:
             fence_m = _FENCE_OPEN_RE.match(line)
             if fence_m:
-                token = fence_m.group(1)
+                token = fence_m.group(1) or fence_m.group(2)
                 in_fence = (token[0], len(token))
                 buf.append(line)
                 continue
@@ -341,7 +372,7 @@ def _parse_hierarchical_sections(text: str, *, is_markdown: bool) -> List[Tuple[
         if in_fence is None:
             fence_m = _FENCE_OPEN_RE.match(line)
             if fence_m:
-                token = fence_m.group(1)
+                token = fence_m.group(1) or fence_m.group(2)
                 in_fence = (token[0], len(token))
                 body_lines.append(line)
                 continue
@@ -639,7 +670,7 @@ def resolve_document_metadata_and_hash(
     if suffix in {".md", ".markdown"}:
         raw_text = file_path.read_text(encoding="utf-8", errors="replace")
         fm_match = _FRONTMATTER_RE.match(raw_text)
-        if fm_match:
+        if fm_match and _is_yaml_frontmatter_block(fm_match.group(1)):
             if allow_frontmatter_acl:
                 fm_meta, body = parse_markdown_frontmatter(raw_text)
                 meta.update(fm_meta)
@@ -860,7 +891,7 @@ def load_document(
         text = file_path.read_text(encoding="utf-8", errors="replace")
         if suffix in {".md", ".markdown"}:
             fm_match = _FRONTMATTER_RE.match(text)
-            if fm_match:
+            if fm_match and _is_yaml_frontmatter_block(fm_match.group(1)):
                 if allow_frontmatter_acl:
                     fm_meta, text = parse_markdown_frontmatter(text)
                     meta.update(fm_meta)

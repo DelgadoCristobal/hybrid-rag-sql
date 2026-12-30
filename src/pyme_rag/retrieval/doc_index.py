@@ -407,6 +407,8 @@ class HybridDocIndex:
 
             queued_chunks: List[Chunk] = []
             queued_hashes: Dict[Tuple[str, str], str] = {}
+            pending_acl_updates: List[Any] = []
+            emptied_docs: List[Tuple[str, str]] = []
 
             for disc in discovered:
                 doc_key = (disc.tenant_id, disc.doc_id)
@@ -419,15 +421,7 @@ class HybridDocIndex:
                     if prev_acl == cur_acl:
                         report.skipped += 1
                     else:
-                        self._doc_store.update_document_acl(
-                            disc.tenant_id,
-                            disc.doc_id,
-                            department=disc.department,
-                            acl_roles=disc.acl_roles,
-                            effective_from=disc.effective_from,
-                            expires_at=disc.expires_at,
-                        )
-                        report.metadata_updated += 1
+                        pending_acl_updates.append(disc)
                     continue
 
                 doc_chunks = load_document(
@@ -453,7 +447,7 @@ class HybridDocIndex:
                     else:
                         report.added += 1
                 elif prev is not None:
-                    self._doc_store.delete_by_doc_ids([disc.doc_id], tenant_id=disc.tenant_id)
+                    emptied_docs.append(doc_key)
 
             if queued_chunks:
                 report.chunks_indexed = self.index_chunks(
@@ -461,6 +455,25 @@ class HybridDocIndex:
                     batch_size=batch_size,
                     content_hashes=queued_hashes,
                 )
+
+            for disc in pending_acl_updates:
+                self._doc_store.update_document_acl(
+                    disc.tenant_id,
+                    disc.doc_id,
+                    department=disc.department,
+                    acl_roles=disc.acl_roles,
+                    effective_from=disc.effective_from,
+                    expires_at=disc.expires_at,
+                )
+                report.metadata_updated += 1
+
+            if emptied_docs:
+                emptied_by_tenant: Dict[str, List[str]] = {}
+                for t_id, d_id in emptied_docs:
+                    emptied_by_tenant.setdefault(t_id, []).append(d_id)
+                for t_id, doc_ids in sorted(emptied_by_tenant.items()):
+                    self._doc_store.delete_by_doc_ids(doc_ids, tenant_id=t_id)
+                    report.pruned += len(doc_ids)
 
             if prune:
                 if scoped_override is not None:
@@ -477,8 +490,8 @@ class HybridDocIndex:
                         self._doc_store.delete_by_doc_ids(to_prune, tenant_id=t_id)
                         report.pruned += len(to_prune)
 
-                if report.pruned > 0:
-                    self.compact()
+            if report.pruned > 0:
+                self.compact()
 
         return report
 

@@ -4,6 +4,7 @@ import logging
 import os
 from pathlib import Path
 import sqlite3
+import struct
 from types import SimpleNamespace
 from typing import List
 import zipfile
@@ -18,7 +19,14 @@ from typer.testing import CliRunner
 from pyme_rag.access import AccessContext
 from pyme_rag.cli import app
 from pyme_rag.config import settings
-from pyme_rag.ingestion.doc_loader import Chunk, chunk_markdown_sections, load_document, split_sentences
+from pyme_rag.ingestion.doc_loader import (
+    Chunk,
+    chunk_markdown_sections,
+    load_document,
+    resolve_document_metadata_and_hash,
+    split_sentences,
+)
+from pyme_rag.ingestion.guards import _validate_file_guards
 from pyme_rag.ingestion.table_loader import load_table_file
 from pyme_rag.retrieval.doc_index import HybridDocIndex, IngestReport, tokenize_for_bm25
 from pyme_rag.retrieval.reranker import CrossEncoderReranker
@@ -693,5 +701,229 @@ def test_cross_encoder_reranker_dynamic_limit_sentinel_guard_and_debug_log(caplo
         rec.levelno == logging.DEBUG and "d2200.md" in rec.message and "1600" in rec.message
         for rec in caplog.records
     )
+
+
+# --- Phase 2B Blind Pre-Merge Review Regression Tests (HIGH-1, MED-1, MED-2, LOW-1) ---
+
+
+def _make_header_spoofed_zip_bomb(path: Path, payload_bytes: int, claimed_uncompressed: int = 128) -> None:
+    """Create a DEFLATE ZIP whose LFH and Central Directory uncompressed_size fields lie about actual size."""
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        zf.writestr("word/document.xml", b"0" * payload_bytes)
+
+    raw = bytearray(path.read_bytes())
+    # Patch Local File Header (signature PK\x03\x04): uncompressed_size is 4-byte little-endian at offset +22.
+    lfh_pos = raw.find(b"PK\x03\x04")
+    assert lfh_pos != -1
+    struct.pack_into("<I", raw, lfh_pos + 22, claimed_uncompressed)
+
+    # Patch Central Directory Header (signature PK\x01\x02): uncompressed_size is 4-byte little-endian at offset +24.
+    cdh_pos = raw.find(b"PK\x01\x02")
+    assert cdh_pos != -1
+    struct.pack_into("<I", raw, cdh_pos + 24, claimed_uncompressed)
+
+    path.write_bytes(bytes(raw))
+
+
+def test_high1_header_spoofed_zip_bomb_rejected_via_stream_verification(tmp_path, monkeypatch):
+    def _must_not_parse(*args, **kwargs):
+        raise AssertionError("Parser was invoked on a header-spoofed ZIP bomb!")
+
+    monkeypatch.setattr(docx, "Document", _must_not_parse)
+    monkeypatch.setattr(pd, "read_excel", _must_not_parse)
+
+    spoofed_docx = tmp_path / "spoofed.docx"
+    spoofed_xlsx = tmp_path / "spoofed.xlsx"
+    # 500 KiB of zeros compressed to ~550 bytes, but LFH + CD headers claim only 128 bytes uncompressed.
+    _make_header_spoofed_zip_bomb(spoofed_docx, payload_bytes=500_000, claimed_uncompressed=128)
+    _make_header_spoofed_zip_bomb(spoofed_xlsx, payload_bytes=500_000, claimed_uncompressed=128)
+
+    # Confirm headers genuinely look benign before our stream guard runs.
+    with zipfile.ZipFile(spoofed_docx, "r") as zf:
+        assert zf.infolist()[0].file_size == 128
+
+    # 1) Header-spoofed uncompressed_size rejected with ValueError (never uncaught BadZipFile) across all entrypoints.
+    monkeypatch.setattr(settings, "max_file_bytes", 25 * 1024 * 1024)
+    monkeypatch.setattr(settings, "max_zip_uncompressed_bytes", 100 * 1024 * 1024)
+    monkeypatch.setattr(settings, "max_zip_ratio", 100.0)
+
+    with pytest.raises(ValueError):
+        _validate_file_guards(spoofed_docx)
+    with pytest.raises(ValueError):
+        load_document(spoofed_docx)
+    with pytest.raises(ValueError):
+        load_table_file(spoofed_xlsx, tmp_path / "tables.db")
+
+    # 2) Tight uncompressed cap also rejects spoofed archives with ValueError.
+    monkeypatch.setattr(settings, "max_zip_ratio", 10_000.0)
+    monkeypatch.setattr(settings, "max_zip_uncompressed_bytes", 100_000)
+
+    with pytest.raises(ValueError):
+        _validate_file_guards(spoofed_docx)
+    with pytest.raises(ValueError):
+        load_document(spoofed_docx)
+    with pytest.raises(ValueError):
+        load_table_file(spoofed_xlsx, tmp_path / "tables.db")
+
+    # 3) Spoofed compress_size (inflated above on-disk archive size) cannot bypass max_zip_ratio.
+    spoofed_comp = tmp_path / "spoofed_comp.docx"
+    with zipfile.ZipFile(spoofed_comp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        zf.writestr("word/document.xml", b"0" * 500_000)
+    raw = bytearray(spoofed_comp.read_bytes())
+    lfh_pos = raw.find(b"PK\x03\x04")
+    cdh_pos = raw.find(b"PK\x01\x02")
+    # Patch compressed_size (offset +18 in LFH, +20 in CDH) to 100_000 so naive ratio would appear to be 5x.
+    struct.pack_into("<I", raw, lfh_pos + 18, 100_000)
+    struct.pack_into("<I", raw, cdh_pos + 20, 100_000)
+    spoofed_comp.write_bytes(bytes(raw))
+
+    monkeypatch.setattr(settings, "max_zip_uncompressed_bytes", 100 * 1024 * 1024)
+    monkeypatch.setattr(settings, "max_zip_ratio", 100.0)
+    with pytest.raises(ValueError, match="max_zip_ratio"):
+        _validate_file_guards(spoofed_comp)
+
+
+def test_med1_markdown_horizontal_rule_preserved_while_real_frontmatter_still_works(tmp_path):
+    hr_doc = tmp_path / "report.md"
+    v1 = (
+        "---\n"
+        "# Executive Summary\n"
+        "Annual target growth is 18 percent across EMEA.\n"
+        "---\n"
+        "## Commercial Details\n"
+        "Standard payment term is Net-30.\n"
+    )
+    hr_doc.write_text(v1, encoding="utf-8")
+
+    # Opening section between horizontal rules is preserved in chunks.
+    chunks = load_document(hr_doc, max_chars=500)
+    combined = "\n".join(c.text for c in chunks)
+    assert "Executive Summary" in combined
+    assert "Annual target growth is 18 percent" in combined
+    assert "Standard payment term is Net-30." in combined
+
+    # Editing text inside the opening section changes SHA-256 hash.
+    _, sha_v1 = resolve_document_metadata_and_hash(hr_doc)
+    v2 = v1.replace("18 percent", "24 percent")
+    hr_doc.write_text(v2, encoding="utf-8")
+    _, sha_v2 = resolve_document_metadata_and_hash(hr_doc)
+    assert sha_v1 != sha_v2
+
+    # Real YAML frontmatter continues to be parsed (when trusted) and stripped (when untrusted).
+    fm_doc = tmp_path / "policy.md"
+    fm_doc.write_text(
+        "---\n"
+        "# ACL metadata comment\n"
+        "tenant_id: acme\n"
+        "department: legal\n"
+        "acl_roles:\n"
+        "  - legal\n"
+        "  - compliance\n"
+        "---\n"
+        "# Legal Policy\n"
+        "Binding arbitration applies.\n",
+        encoding="utf-8",
+    )
+    trusted_chunks = load_document(fm_doc, allow_frontmatter_acl=True)
+    assert len(trusted_chunks) == 1
+    assert trusted_chunks[0].tenant_id == "acme"
+    assert trusted_chunks[0].department == "legal"
+    assert trusted_chunks[0].acl_roles == ("legal", "compliance")
+    assert "tenant_id" not in trusted_chunks[0].text
+    assert "Binding arbitration applies." in trusted_chunks[0].text
+
+    untrusted_chunks = load_document(fm_doc, allow_frontmatter_acl=False)
+    assert untrusted_chunks[0].tenant_id == "default"
+    assert "tenant_id" not in untrusted_chunks[0].text
+
+
+def test_med2_inline_triple_backtick_code_span_does_not_hijack_fence_state():
+    md = (
+        "# Guide\n\n"
+        "Use ```inline_code``` is a code span on one line.\n\n"
+        "## RealNextSection\n"
+        "Important policy clause after inline code span.\n"
+    )
+    chunks = chunk_markdown_sections(md, doc_id="guide.md", filename="guide.md", max_chars=500)
+    assert len(chunks) == 2
+    assert chunks[0].section == "Guide"
+    assert "```inline_code```" in chunks[0].text
+    assert chunks[1].section == "RealNextSection"
+    assert "Guide > RealNextSection" in chunks[1].text
+    assert "Important policy clause after inline code span." in chunks[1].text
+
+
+def test_low1_emptied_pdf_prunes_and_compacts_and_acl_updates_defer_on_parse_error(tmp_path, monkeypatch):
+    # 1) Replacing a valid PDF with a scanned 0-text PDF increments report.pruned, warns, and compacts vector slots.
+    docs_dir = tmp_path / "pdf_replace"
+    docs_dir.mkdir()
+    target_pdf = docs_dir / "contract.pdf"
+
+    pdf_v1 = fitz.open()
+    p = pdf_v1.new_page()
+    p.insert_text((72, 72), "Valid contract clause ALPHA-101.")
+    pdf_v1.save(target_pdf)
+    pdf_v1.close()
+
+    enc = _CountingHashEncoder(dim=32)
+    with HybridDocIndex(db_path=tmp_path / "low1_a.db", encoder=enc) as idx:
+        r1 = idx.ingest_directory(docs_dir)
+        assert r1.added == 1
+        assert idx.count() == 1
+        assert idx.vector_store.capacity == 1
+
+        # Replace with a blank/scanned 0-text PDF.
+        pdf_v2 = fitz.open()
+        pdf_v2.new_page()
+        pdf_v2.save(target_pdf)
+        pdf_v2.close()
+
+        r2 = idx.ingest_directory(docs_dir, prune=False)
+        assert r2.pruned == 1
+        assert any("scanned" in w.lower() and "contract.pdf" in w for w in r2.warnings)
+        assert idx.count() == 0
+        assert idx.vector_store.capacity == 0
+
+    # 2) Deferred ACL updates: a_good.md ACL update must NOT commit when z_bad.pdf raises during load_document.
+    atomic_dir = tmp_path / "atomic_dir"
+    atomic_dir.mkdir()
+    (atomic_dir / "a_good.md").write_text("# Good\nStable policy document.", encoding="utf-8")
+
+    with HybridDocIndex(db_path=tmp_path / "low1_b.db", encoder=_CountingHashEncoder(dim=32)) as idx:
+        r_init = idx.ingest_directory(
+            atomic_dir,
+            tenant_id="acme",
+            department="hr",
+            acl_roles=("hr",),
+        )
+        assert r_init.added == 1
+
+        # Add a failing PDF (exceeds max_pdf_pages) sorted alphabetically after a_good.md.
+        bad_pdf = atomic_dir / "z_bad.pdf"
+        big = fitz.open()
+        for i in range(4):
+            pg = big.new_page()
+            pg.insert_text((72, 72), f"Page {i + 1}")
+        big.save(bad_pdf)
+        big.close()
+
+        monkeypatch.setattr(settings, "max_pdf_pages", 2)
+        with pytest.raises(ValueError, match="max_pdf_pages"):
+            idx.ingest_directory(
+                atomic_dir,
+                tenant_id="acme",
+                department="finance",
+                acl_roles=("finance",),
+            )
+
+        # Partial ACL update for a_good.md MUST NOT have been committed.
+        hr_ctx = AccessContext(tenant_id="acme", roles=frozenset({"hr"}), departments=frozenset({"hr"}))
+        fin_ctx = AccessContext(tenant_id="acme", roles=frozenset({"finance"}), departments=frozenset({"finance"}))
+        assert [h["doc_id"] for h in idx.search_bm25("Stable policy", access=hr_ctx)] == ["a_good.md"]
+        assert idx.search_bm25("Stable policy", access=fin_ctx) == []
+        state = idx.document_store.get_documents_state(tenant_id="acme")
+        assert state[("acme", "a_good.md")]["department"] == "hr"
+        assert state[("acme", "a_good.md")]["acl_roles"] == ("hr",)
+
 
 
